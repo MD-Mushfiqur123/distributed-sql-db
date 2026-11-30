@@ -1,1 +1,52 @@
 # distributed-sql-db
+
+A from-scratch distributed SQL database, built flagship-style in phases.
+
+## Status
+
+| Phase | Scope | State |
+|---|---|---|
+| 2.1 | LSM storage engine (memtable, SSTable, bloom, compaction, read/write paths, benchmark) | **done** |
+| 2.2 (core) | WAL format, checksums, kill-9 crash recovery | **core done** (group commit + fsync policy tuning pending) |
+| 2.2 | WAL chapter + recovery test report | partial (see STORAGE.md §2.2) |
+| 2.3 | MVCC + transactions | not started |
+| 2.4 | SQL layer: parser → planner → executor | not started |
+| 2.5 | Raft consensus | not started |
+| 2.6 | Distributed queries + failure testing | not started |
+| 2.7 | Architecture docs, blog, benchmarks | STORAGE.md + 2 ADRs done |
+
+## Layout
+
+```
+internal/skiplist   memtable: concurrent ordered skip list
+internal/bloom      per-SSTable bloom filters
+internal/sstable    immutable sorted on-disk table format
+internal/wal        write-ahead log: CRC'd records, torn-tail recovery
+internal/lsm        engine: Put/Get/Delete, flush, leveled compaction
+cmd/dbench          benchmark CLI
+docs/adr/           architecture decision records
+STORAGE.md          storage engine design + benchmark report
+```
+
+## Quick start
+
+```bash
+go test ./... -race          # unit + integration + kill-9 crash tests
+go test ./internal/lsm -bench . -benchtime 2s -run '^$'
+go run ./cmd/dbench -dir /tmp/dbench-data -keys 50000
+```
+
+Crash-recovery proof (child process writes fsync'd records and SIGKILLs
+itself; parent verifies zero data loss):
+
+```bash
+go test ./internal/lsm -run 'TestKill9' -v
+```
+
+## References
+
+- O'Neil et al. (1996), *The Log-Structured Merge-Tree (LSM-Tree)*
+- Petrov, *Database Internals* (LSM vs B-tree, WAL)
+- LevelDB design doc, RocksDB wiki
+- Mohan et al. (1992), *ARIES*
+- Ongaro & Ousterhout (2014), *Raft*
