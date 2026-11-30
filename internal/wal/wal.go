@@ -13,6 +13,7 @@
 package wal
 
 import (
+	"bufio"
 	"encoding/binary"
 	"errors"
 	"hash/crc32"
@@ -44,8 +45,15 @@ type Record struct {
 
 // Log is an append-only WAL file.
 type Log struct {
-	f *os.File
+	f      *os.File
+	bw     *bufio.Writer
+	offset int64 // logical bytes written (including buffered); drives group commit
 }
+
+// BufferBytes is the userspace write buffer; flushed on every Sync, Rotate,
+// and Close. Records still in the buffer at crash time are lost, which is
+// exactly the durability contract: only synced records are promised.
+const BufferBytes = 4 * 1024
 
 // Open creates or opens a WAL at dir/wal.log and returns it plus the number
 // of valid records found (for recovery accounting).
@@ -58,11 +66,14 @@ func Open(dir string) (*Log, int, error) {
 	if err != nil {
 		return nil, 0, err
 	}
-	l := &Log{f: f}
+	l := &Log{f: f, bw: bufio.NewWriterSize(f, BufferBytes)}
 	n, err := l.validateExisting()
 	if err != nil {
 		f.Close()
 		return nil, 0, err
+	}
+	if fi, err := f.Stat(); err == nil {
+		l.offset = fi.Size()
 	}
 	return l, n, nil
 }
@@ -119,17 +130,28 @@ func (l *Log) Append(t Type, key, value []byte, sync bool) error {
 	binary.LittleEndian.PutUint32(rec[4:8], crc32.Checksum(payload, crcTable))
 	copy(rec[headerSize:], payload)
 
-	if _, err := l.f.Write(rec); err != nil {
+	if _, err := l.bw.Write(rec); err != nil {
 		return err
 	}
+	l.offset += int64(len(rec))
 	if sync {
-		return l.f.Sync()
+		return l.Sync()
 	}
 	return nil
 }
 
-// Sync flushes buffered writes to stable storage.
-func (l *Log) Sync() error { return l.f.Sync() }
+// Offset returns the current end offset of the log. A record appended before
+// offset O is durable once an fsync has completed with O <= the fsync's
+// target offset.
+func (l *Log) Offset() int64 { return l.offset }
+
+// Sync flushes the userspace buffer and fsyncs the file.
+func (l *Log) Sync() error {
+	if err := l.bw.Flush(); err != nil {
+		return err
+	}
+	return l.f.Sync()
+}
 
 // Replay decodes every valid record in order, stopping at the first torn or
 // corrupted tail.
@@ -183,6 +205,9 @@ func decode(payload []byte) (Record, error) {
 // Rotate atomically replaces the log with a fresh empty file (used after a
 // memtable flush so the WAL never outlives its data's persistence).
 func (l *Log) Rotate() error {
+	if err := l.bw.Flush(); err != nil {
+		return err
+	}
 	if err := l.f.Sync(); err != nil {
 		return err
 	}
@@ -201,11 +226,16 @@ func (l *Log) Rotate() error {
 		return err
 	}
 	l.f = f
+	l.bw.Reset(f)
+	l.offset = 0
 	return os.Remove(old + ".flushed")
 }
 
 // Close syncs and closes the log.
 func (l *Log) Close() error {
+	if err := l.bw.Flush(); err != nil {
+		return err
+	}
 	if err := l.f.Sync(); err != nil {
 		return err
 	}

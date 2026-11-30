@@ -1,8 +1,8 @@
 // Package lsm implements the log-structured merge-tree storage engine
-// (O'Neil et al., 1996): WAL → memtable → immutable SSTables with leveled
-// compaction. Reads consult the memtable, then every level, using per-table
-// bloom filters to skip absent keys and sequence numbers to resolve the
-// newest version.
+// (O'Neil et al., 1996): WAL → memtable → immutable SSTables with background
+// leveled compaction, following the LevelDB architecture: immutable version
+// snapshots give lock-free reads, a background goroutine performs
+// compactions, and WAL fsyncs are batched via group commit.
 package lsm
 
 import (
@@ -13,6 +13,8 @@ import (
 	"sort"
 	"strings"
 	"sync"
+	"sync/atomic"
+	"time"
 
 	"github.com/vibe/distributed-sql-db/internal/skiplist"
 	"github.com/vibe/distributed-sql-db/internal/sstable"
@@ -21,14 +23,16 @@ import (
 
 // Options configures the engine. Zero fields fall back to defaults.
 type Options struct {
-	Dir                 string
-	Sync                bool  // fsync WAL on every write (durability vs throughput)
-	MemTableBytes       int64 // flush memtable above this footprint
-	L0CompactionTrigger int   // L0 file count that triggers L0→L1
-	BaseLevelBytes      int64 // target size of L1
-	LevelMultiplier     int   // target size growth per level
-	MaxLevels           int   // total levels (L0..MaxLevels-1)
-	MaxOutputBytes      int64 // split compacted output files above this
+	Dir string
+	// Sync, when true, makes every acknowledged write durable before Put
+	// returns, using group commit: concurrent writers share one fsync.
+	Sync                bool
+	MemTableBytes       int64
+	L0CompactionTrigger int
+	BaseLevelBytes      int64
+	LevelMultiplier     int
+	MaxLevels           int
+	MaxOutputBytes      int64
 }
 
 // DefaultOptions returns conservative defaults for a single-node demo engine.
@@ -36,12 +40,12 @@ func DefaultOptions(dir string) Options {
 	return Options{
 		Dir:                 dir,
 		Sync:                false,
-		MemTableBytes:       1 << 20, // 1 MiB
+		MemTableBytes:       1 << 20,
 		L0CompactionTrigger: 4,
-		BaseLevelBytes:      4 << 20, // 4 MiB
+		BaseLevelBytes:      4 << 20,
 		LevelMultiplier:     10,
 		MaxLevels:           7,
-		MaxOutputBytes:      8 << 20, // 8 MiB
+		MaxOutputBytes:      8 << 20,
 	}
 }
 
@@ -66,6 +70,13 @@ func (o Options) maxLevels() int {
 	return 7
 }
 
+// version is an immutable snapshot of the LSM tree: one slice of table
+// metadata per level. Readers load it atomically; writers publish new
+// versions via copy-on-edit under verMu.
+type version struct {
+	levels [][]*tableMeta
+}
+
 type tableMeta struct {
 	level  int
 	num    uint64
@@ -78,54 +89,70 @@ type tableMeta struct {
 
 // DB is the storage engine. All public methods are safe for concurrent use.
 type DB struct {
-	opts        Options
-	mu          sync.RWMutex
-	mem         *skiplist.SkipList
-	wlog        *wal.Log
-	levels      [][]*tableMeta
-	nextNum     uint64
-	cp          []int
-	compactions CompactionStats
-	closed      bool
+	opts    Options
+	version atomic.Pointer[version]
+	verMu   sync.Mutex // serializes version publishes
+
+	mu  sync.RWMutex // serializes WAL append + memtable mutation
+	mem *skiplist.SkipList
+	log *wal.Log
+
+	writeQ    chan *writeReq
+	syncCount atomic.Uint64
+
+	compactMu sync.Mutex // one compaction at a time
+	cp        []int      // per-level compaction pointers (compactMu only)
+
+	numMu   sync.Mutex // guards nextNum
+	nextNum uint64
+
+	kick        chan struct{}
+	condMu      sync.Mutex
+	compactCond *sync.Cond
+
+	statsMu      sync.Mutex
+	compactions  CompactionStats
+	compactionEr error
+
+	closed atomic.Bool
+	done   chan struct{}
+	wg     sync.WaitGroup
 }
 
 var tableRe = regexp.MustCompile(`^(\d{6})-L(\d+)\.sst$`)
 
 // Open recovers the database from dir: loads existing SSTables into their
-// levels, then replays the WAL into a fresh memtable. Sequence numbering
-// continues above the highest sequence stored on disk.
+// levels, replays the WAL into a fresh memtable, and starts the background
+// compactor. Sequence numbering continues above the highest stored sequence.
 func Open(opts Options) (*DB, error) {
 	if err := os.MkdirAll(opts.Dir, 0o755); err != nil {
 		return nil, err
 	}
-	wlog, _, err := wal.Open(opts.Dir)
+	log, _, err := wal.Open(opts.Dir)
 	if err != nil {
 		return nil, err
 	}
 	db := &DB{
-		opts:   opts,
-		wlog:   wlog,
-		mem:    skiplist.New(),
-		levels: make([][]*tableMeta, opts.maxLevels()),
-		cp:     make([]int, opts.maxLevels()),
+		opts: opts,
+		log:  log,
+		mem:  skiplist.New(),
+		cp:   make([]int, opts.maxLevels()),
+		kick: make(chan struct{}, 1),
+		done: make(chan struct{}),
 	}
-	if err := db.loadTables(); err != nil {
-		wlog.Close()
+	db.compactCond = sync.NewCond(&db.condMu)
+	db.writeQ = make(chan *writeReq, 1024)
+
+	ver := &version{levels: make([][]*tableMeta, opts.maxLevels())}
+	maxSeq := uint64(0)
+	if err := db.loadTables(ver, &maxSeq); err != nil {
+		log.Close()
 		return nil, err
 	}
-
-	maxSeq := uint64(0)
-	for _, lvl := range db.levels {
-		for _, m := range lvl {
-			if s := m.reader.MaxSeq(); s > maxSeq {
-				maxSeq = s
-			}
-		}
-	}
+	db.version.Store(ver)
 	db.mem.SetSeq(maxSeq)
 
-	replayed := 0
-	_, err = wlog.Replay(func(r wal.Record) error {
+	if _, err := log.Replay(func(r wal.Record) error {
 		switch r.Type {
 		case wal.TypePut:
 			db.mem.Insert(r.Key, r.Value)
@@ -134,24 +161,20 @@ func Open(opts Options) (*DB, error) {
 		default:
 			return fmt.Errorf("lsm: unknown WAL record type %d", r.Type)
 		}
-		replayed++
 		return nil
-	})
-	if err != nil {
-		wlog.Close()
+	}); err != nil {
+		log.Close()
 		return nil, err
 	}
-	if db.mem.Size() >= db.opts.memTableBytes() {
-		if err := db.Flush(); err != nil {
-			wlog.Close()
-			return nil, err
-		}
-	}
-	_ = replayed
+
+	db.wg.Add(2)
+	go db.writerLoop()
+	go db.compactorLoop()
+	db.signalCompactor()
 	return db, nil
 }
 
-func (db *DB) loadTables() error {
+func (db *DB) loadTables(ver *version, maxSeq *uint64) error {
 	entries, err := os.ReadDir(db.opts.Dir)
 	if err != nil {
 		return err
@@ -191,65 +214,46 @@ func (db *DB) loadTables() error {
 			size:   fi.Size(),
 			reader: r,
 		}
-		db.levels[level] = append(db.levels[level], meta)
+		ver.levels[level] = append(ver.levels[level], meta)
+		if s := r.MaxSeq(); s > *maxSeq {
+			*maxSeq = s
+		}
 		if num >= db.nextNum {
 			db.nextNum = num + 1
 		}
 	}
-	sort.Slice(db.levels[0], func(i, j int) bool { return db.levels[0][i].num > db.levels[0][j].num })
-	for l := 1; l < len(db.levels); l++ {
-		sort.Slice(db.levels[l], func(i, j int) bool {
-			return string(db.levels[l][i].minKey) < string(db.levels[l][j].minKey)
-		})
+	sort.Slice(ver.levels[0], func(i, j int) bool { return ver.levels[0][i].num > ver.levels[0][j].num })
+	for l := 1; l < len(ver.levels); l++ {
+		sortByMinKey(ver.levels[l])
 	}
 	return nil
 }
 
-// Put stores key → value durably (WAL first, then memtable).
-func (db *DB) Put(key, value []byte) error {
-	return db.write(wal.TypePut, key, value)
-}
-
-// Delete writes a tombstone for key.
-func (db *DB) Delete(key []byte) error {
-	return db.write(wal.TypeDelete, key, nil)
-}
-
-func (db *DB) write(t wal.Type, key, value []byte) error {
-	db.mu.Lock()
-	defer db.mu.Unlock()
-	if db.closed {
-		return os.ErrClosed
+// throttle blocks writes while L0 is far above its compaction trigger,
+// giving the background compactor a chance to drain the level (backpressure).
+func (db *DB) throttle() {
+	trigger := 2 * db.opts.l0Trigger()
+	for {
+		if db.closed.Load() {
+			return
+		}
+		if v := db.version.Load(); len(v.levels[0]) < trigger {
+			return
+		}
+		db.condMu.Lock()
+		db.compactCond.Wait()
+		db.condMu.Unlock()
 	}
-	if err := db.wlog.Append(t, key, value, db.opts.Sync); err != nil {
-		return err
-	}
-	db.mem.Insert(key, value)
-	if db.mem.Size() >= db.opts.memTableBytes() {
-		return db.flushLocked()
-	}
-	return nil
-}
-
-// Flush writes the current memtable to an L0 SSTable and rotates the WAL.
-func (db *DB) Flush() error {
-	db.mu.Lock()
-	defer db.mu.Unlock()
-	if db.closed {
-		return os.ErrClosed
-	}
-	return db.flushLocked()
 }
 
 func (db *DB) flushLocked() error {
-	if err := db.rotateWALLocked(); err != nil {
+	if err := db.log.Rotate(); err != nil {
 		return err
 	}
 	if db.mem.Len() == 0 {
 		return nil
 	}
-	num := db.nextNum
-	db.nextNum++
+	num := db.allocNum()
 	w := &sstable.Writer{}
 	var maxSeq uint64
 	var err error
@@ -274,15 +278,45 @@ func (db *DB) flushLocked() error {
 	if err != nil {
 		return err
 	}
-	db.levels[0] = append([]*tableMeta{meta}, db.levels[0]...)
+	db.publish(func(v *version) *version {
+		nv := v.clone()
+		nv.levels[0] = append([]*tableMeta{meta}, v.levels[0]...)
+		return nv
+	})
 	newMem := skiplist.New()
-	newMem.SetSeq(db.mem.Seq()) // keep the global sequence monotonic across flushes
+	newMem.SetSeq(db.mem.Seq())
 	db.mem = newMem
-	return db.maybeCompactLocked()
+	db.signalCompactor()
+	return nil
 }
 
-func (db *DB) rotateWALLocked() error {
-	return db.wlog.Rotate()
+func (db *DB) allocNum() uint64 {
+	db.numMu.Lock()
+	defer db.numMu.Unlock()
+	n := db.nextNum
+	db.nextNum++
+	return n
+}
+
+// publish applies a copy-on-edit version transition atomically; edit runs
+// under verMu and must derive the next version purely from its argument.
+func (db *DB) publish(edit func(*version) *version) {
+	db.verMu.Lock()
+	defer db.verMu.Unlock()
+	for {
+		cur := db.version.Load()
+		if db.version.CompareAndSwap(cur, edit(cur)) {
+			return
+		}
+	}
+}
+
+func (v *version) clone() *version {
+	nv := &version{levels: make([][]*tableMeta, len(v.levels))}
+	for l := range v.levels {
+		nv.levels[l] = append(nv.levels[l], v.levels[l]...)
+	}
+	return nv
 }
 
 // writeTable durably persists raw table bytes and returns its metadata.
@@ -331,22 +365,26 @@ func (db *DB) writeTable(num uint64, level int, raw []byte) (*tableMeta, error) 
 }
 
 // Get returns the newest value for key; found is false for absent keys and
-// tombstones.
+// tombstones. Reads never block on writes or compaction: the memtable is
+// sampled under a short read lock, then an immutable version snapshot is
+// scanned lock-free.
 func (db *DB) Get(key []byte) (value []byte, found bool, err error) {
-	db.mu.RLock()
-	defer db.mu.RUnlock()
-	if db.closed {
+	if db.closed.Load() {
 		return nil, false, os.ErrClosed
 	}
-	if v, ok := db.mem.Get(key); ok {
+	db.mu.RLock()
+	v, ok := db.mem.Get(key)
+	db.mu.RUnlock()
+	if ok {
 		if v == nil {
 			return nil, false, nil
 		}
 		return v, true, nil
 	}
+	ver := db.version.Load()
 	var best *sstable.Entry
-	for lvl := 0; lvl < len(db.levels); lvl++ {
-		for _, m := range db.levels[lvl] {
+	for lvl := range ver.levels {
+		for _, m := range ver.levels[lvl] {
 			if less(key, m.minKey) || less(m.maxKey, key) {
 				continue
 			}
@@ -370,16 +408,64 @@ func (db *DB) Get(key []byte) (value []byte, found bool, err error) {
 
 func less(a, b []byte) bool { return string(a) < string(b) }
 
-// Close syncs the WAL. Committed data survives via WAL replay on the next
-// open; the memtable is not force-flushed.
+func (db *DB) signalCompactor() {
+	select {
+	case db.kick <- struct{}{}:
+	default:
+	}
+}
+
+// compactorLoop drains compactions whenever signalled, until shutdown.
+func (db *DB) compactorLoop() {
+	defer db.wg.Done()
+	for {
+		select {
+		case <-db.done:
+			return
+		case <-db.kick:
+		}
+		for {
+			if db.closed.Load() {
+				return
+			}
+			more, err := db.compactOnce()
+			if err != nil {
+				db.statsMu.Lock()
+				if db.compactionEr == nil {
+					db.compactionEr = err
+				}
+				db.statsMu.Unlock()
+				break
+			}
+			if !more {
+				break
+			}
+		}
+		db.condMu.Lock()
+		db.compactCond.Broadcast()
+		db.condMu.Unlock()
+	}
+}
+
+// CompactionError returns the first background compaction failure, if any.
+func (db *DB) CompactionError() error {
+	db.statsMu.Lock()
+	defer db.statsMu.Unlock()
+	return db.compactionEr
+}
+
+// Close stops the compactor and syncs the WAL. Committed data survives via
+// WAL replay on the next open; the memtable is not force-flushed.
 func (db *DB) Close() error {
-	db.mu.Lock()
-	defer db.mu.Unlock()
-	if db.closed {
+	if db.closed.Swap(true) {
 		return nil
 	}
-	db.closed = true
-	return db.wlog.Close()
+	close(db.done)
+	db.condMu.Lock()
+	db.compactCond.Broadcast()
+	db.condMu.Unlock()
+	db.wg.Wait()
+	return db.log.Close()
 }
 
 // LevelStat summarizes one level of the LSM tree.
@@ -391,16 +477,33 @@ type LevelStat struct {
 // Stats returns a point-in-time snapshot of engine internals.
 func (db *DB) Stats() (memBytes int64, memEntries int, levels []LevelStat, comp CompactionStats) {
 	db.mu.RLock()
-	defer db.mu.RUnlock()
 	memBytes = db.mem.Size()
 	memEntries = db.mem.Len()
-	levels = make([]LevelStat, len(db.levels))
-	for l := range db.levels {
-		levels[l].Files = len(db.levels[l])
-		for _, m := range db.levels[l] {
+	db.mu.RUnlock()
+
+	ver := db.version.Load()
+	levels = make([]LevelStat, len(ver.levels))
+	for l := range ver.levels {
+		levels[l].Files = len(ver.levels[l])
+		for _, m := range ver.levels[l] {
 			levels[l].Bytes += m.size
 		}
 	}
+	db.statsMu.Lock()
 	comp = db.compactions
+	db.statsMu.Unlock()
 	return
+}
+
+// waitForCompactions polls until the background compactor has performed at
+// least one compaction or the deadline expires. Test helper.
+func (db *DB) waitForCompactions(timeout time.Duration) bool {
+	deadline := time.Now().Add(timeout)
+	for time.Now().Before(deadline) {
+		if _, _, _, c := db.Stats(); c.Invocations > 0 {
+			return true
+		}
+		time.Sleep(2 * time.Millisecond)
+	}
+	return false
 }

@@ -9,6 +9,7 @@ import (
 	"fmt"
 	"os"
 	"sort"
+	"sync"
 	"time"
 
 	"github.com/vibe/distributed-sql-db/internal/lsm"
@@ -19,6 +20,8 @@ func main() {
 	keys := flag.Int("keys", 100000, "number of distinct keys")
 	valueSize := flag.Int("value-size", 100, "value bytes")
 	churnRounds := flag.Int("churn", 5, "overwrite rounds for compaction cost")
+	concurrency := flag.Int("concurrency", 1, "parallel writer goroutines")
+	doSync := flag.Bool("sync", false, "fsync per write (group commit)")
 	flag.Parse()
 
 	if *dir == "" {
@@ -28,26 +31,38 @@ func main() {
 	fmt.Printf("dbench: dir=%s keys=%d valueSize=%d\n", *dir, *keys, *valueSize)
 
 	opts := lsm.DefaultOptions(*dir)
+	opts.Sync = *doSync
 	db, err := lsm.Open(opts)
 	must(err)
 	defer db.Close()
 
 	value := make([]byte, *valueSize)
-	key := make([]byte, 10)
 
-	// ---- Write throughput (fresh keys, WAL sync off) ----
+	// ---- Write throughput (fresh keys) ----
 	start := time.Now()
-	for i := 0; i < *keys; i++ {
-		binary.LittleEndian.PutUint64(key, uint64(i))
-		must(db.Put(key, value))
+	var wg sync.WaitGroup
+	perWorker := *keys / *concurrency
+	for w := 0; w < *concurrency; w++ {
+		wg.Add(1)
+		go func(w int) {
+			defer wg.Done()
+			key := make([]byte, 10)
+			for i := 0; i < perWorker; i++ {
+				binary.LittleEndian.PutUint64(key, uint64(w*perWorker+i))
+				must(db.Put(key, value))
+			}
+		}(w)
 	}
+	wg.Wait()
 	writeDur := time.Since(start)
 	wOps := float64(*keys) / writeDur.Seconds()
 	wMB := float64(*keys) * float64(*valueSize) / (1 << 20) / writeDur.Seconds()
-	fmt.Printf("write: %d ops in %s → %.0f ops/s (%.1f MiB/s)\n", *keys, writeDur.Round(time.Millisecond), wOps, wMB)
+	fmt.Printf("write: %d ops (%d workers, doSync=%v) in %s → %.0f ops/s (%.1f MiB/s)\n",
+		*concurrency*perWorker, *concurrency, *doSync, writeDur.Round(time.Millisecond), wOps, wMB)
 
 	// ---- Point-read latency (hits) ----
 	readLat := make([]time.Duration, 0, *keys)
+	key := make([]byte, 10)
 	for i := 0; i < *keys; i++ {
 		binary.LittleEndian.PutUint64(key, uint64(i))
 		t0 := time.Now()
@@ -78,15 +93,23 @@ func main() {
 	_, _, _, cb := db.Stats()
 	start = time.Now()
 	for round := 0; round < *churnRounds; round++ {
-		for i := 0; i < *keys; i++ {
-			binary.LittleEndian.PutUint64(key, uint64(i))
-			must(db.Put(key, value))
+		for w := 0; w < *concurrency; w++ {
+			wg.Add(1)
+			go func(w int) {
+				defer wg.Done()
+				wkey := make([]byte, 10)
+				for i := 0; i < perWorker; i++ {
+					binary.LittleEndian.PutUint64(wkey, uint64(w*perWorker+i))
+					must(db.Put(wkey, value))
+				}
+			}(w)
 		}
+		wg.Wait()
 	}
 	churnDur := time.Since(start)
 	_, _, after, ca := db.Stats()
-	fmt.Printf("churn: %d rounds × %d overwrites in %s → %.0f ops/s\n",
-		*churnRounds, *keys, churnDur.Round(time.Millisecond),
+	fmt.Printf("churn: %d rounds × %d overwrites (%d workers) in %s → %.0f ops/s\n",
+		*churnRounds, *keys, *concurrency, churnDur.Round(time.Millisecond),
 		float64(*churnRounds**keys)/churnDur.Seconds())
 	fmt.Printf("compaction: invocations %d → %d, bytes read %.1f MiB, written %.1f MiB, time %s\n",
 		cb.Invocations, ca.Invocations,

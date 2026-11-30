@@ -78,15 +78,27 @@ consult it before touching a table's blocks, which is why misses cost
   when merging into the bottommost level (older versions cannot exist below).
 - Output is split into ≤ 8 MiB files, written as `.tmp`, fsync'd, then
   atomically renamed.
-- Compaction currently runs inline under the write lock (see Known
-  limitations).
+- Compaction runs on a **background goroutine** and never blocks the write
+  path directly. Level edits are published as copy-on-write edits to an
+  immutable `version` snapshot (see §2.1.5); a single-compactor mutex
+  guarantees at most one compaction at a time.
+- **Backpressure**: when L0 reaches 2× its compaction trigger, writers block
+  on a condition variable until the compactor broadcasts (LevelDB-style
+  write stall).
 
-## 2.1.5 Read path
+## 2.1.5 Read path (lock-free via version snapshots)
+
+The set of live tables is an immutable `version` snapshot
+(`levels [][]*tableMeta`) published through an `atomic.Pointer`, exactly like
+LevelDB's `Version`. Compaction and flush build a new version by applying an
+edit (files added / deleted) to the current snapshot under a CAS loop; they
+never mutate a snapshot readers may be using.
 
 ```
 Get(key)
-  1. memtable        → hit: return (tombstone ⇒ absent)
-  2. for each level L0..L6:
+  1. memtable under db.mu.RLock → hit: return (tombstone ⇒ absent)
+  2. v := version.Load()        — lock-free snapshot
+     for each level L0..L6 in v:
        key-range check (min/max of table)  → skip table
        bloom filter MayContain             → skip table
        index binary search → block scan    → candidate entry
@@ -97,81 +109,132 @@ The highest-seq-wins rule across levels (instead of first-level-wins) makes
 reads robust to crash windows during compaction without a MANIFEST; under
 normal operation both rules agree.
 
-## 2.1.6 Write path
+## 2.1.6 Write path — single-writer pipeline with group commit
+
+Every mutation is funneled through **one writer goroutine** that owns the WAL
+file, the memtable, and the flush path. This is the same shape as LevelDB's
+single writer thread, and it exists for a measured reason: the kernel
+serializes `write()` against `fsync()` on the same inode, so per-writer
+appends from many goroutines cannot be batched into one fsync (measured
+records/fsync = 1.00 with a per-writer coordinator). Funneling them into a
+single drainer restores batchability.
 
 ```
-Put/Delete
-  1. WAL append: [u32 len][u32 crc][type | varint klen | key | value]
-     (fsync here when Options.Sync = true)
-  2. memtable insert (in-place overwrite or tombstone)
-  3. if memtable footprint ≥ MemTableBytes (1 MiB default):
-       rotate WAL → write L0 SSTable (tmp → fsync → rename) →
-       replace memtable (sequence counter carried over) →
-       run leveled compaction
+Put/Delete (any goroutine)
+  throttle()                     — block if L0 ≥ 2× trigger
+  enqueue writeReq               — buffered channel
+
+writerLoop (1 goroutine)
+  drain up to 4096 requests      — group
+  mu.Lock: WAL appends + memtable inserts (in-order)
+  mu.Unlock
+  one log.Sync() if any member asked for durability
+  ack every request              — group commit
+  process flush requests; inline-flush when memtable ≥ MemTableBytes
+
+flush:  rotate WAL → write L0 SSTable (tmp → fsync → rename) →
+        publish version edit → swap memtable (seq carried over) →
+        signal background compactor
+compaction: background goroutine, see §2.1.4
 ```
+
+Client-visible semantics: an ack returned from `Put` with `Sync=true` means
+the record's fsync has completed; `Sync=false` acks once the record is in the
+memtable and in the WAL's userspace buffer.
 
 ## 2.2 (early) WAL + crash recovery
 
 - Record header: length + CRC32C; replay stops at the first torn or
   corrupted tail and the file is truncated, so a `kill -9` at any instant
   leaves a valid prefix.
-- `Options.Sync = true` gives per-write fsync; `false` batches durability at
-  flush/rotate/close (group commit is Phase 2.2.2).
+- **Group commit is implemented (2.2.2)**: `Options.Sync = true` per-write
+  fsyncs are coalesced by the single-writer pipeline (§2.1.6). Measured
+  **4.0 records per fsync** under 8 concurrent durable writers (batch cap
+  4096; the harness's inter-arrival time is the only thing keeping this from
+  batching higher), lifting durable throughput from 854 to **3,244 ops/s**
+  (3.8×) in dbench.
+- The WAL has a 4 KiB userspace buffer (`bufio`): appends land in memory and
+  are pushed to the kernel on flush/fsync/rotate. Unsynced records beyond
+  what reached the kernel at crash time are lost by design — synced records
+  are never lost.
 - Recovery: load SSTables from filenames → floor sequence counter from table
   footers → replay WAL into a fresh memtable.
 - Proof by test: `TestKill9SyncedZeroLoss` spawns a child process that writes
   300 fsync'd records and SIGKILLs itself; the parent reopens and verifies
   **zero data loss**. `TestKill9UnsyncedPrefix` verifies the unsynced variant
-  always recovers a clean, consistent prefix.
+  always recovers a clean, consistent prefix. Concurrency proofs:
+  `TestConcurrentWritersGroupCommit` (8×150 durable writers, reopen verify),
+  `TestGroupCommitBatching` (asserts fsyncs ≪ writes),
+  `TestThrottleBackpressure` (L0 never exceeds 2× trigger under load).
 
 ## 2.1.7 Benchmark results
 
 Machine: sandbox container, 5 vCPUs, page-cache-backed disk (no real fsync
 latency — treat `WriteSync` as an upper bound on relative overhead).
+Full comparison against LevelDB's reference numbers lives in
+[BENCHMARKS.md](docs/BENCHMARKS.md).
 
-`go test ./internal/lsm -bench . -benchtime 2s`:
+`go test ./internal/lsm -bench . -benchtime 2s -run '^$'`:
 
 ```
-BenchmarkDBWrite-5             57792   48417 ns/op   2.23 MB/s
-BenchmarkDBWriteSync-5          2125 1188996 ns/op   0.09 MB/s
-BenchmarkDBReadHit-5          1446514    1638 ns/op
-BenchmarkDBReadMiss-5         5671856   466.1 ns/op
-BenchmarkDBOverwriteChurn-5     42015  49186 ns/op
+BenchmarkDBWrite-5                  7469 ns/op   14.46 MB/s
+BenchmarkDBWriteSync-5           1120044 ns/op
+BenchmarkDBReadHit-5                1605 ns/op
+BenchmarkDBReadMiss-5               441.8 ns/op
+BenchmarkDBConcurrentWrite-5        4172 ns/op   25.89 MB/s
+BenchmarkDBConcurrentWriteSync-5  485953 ns/op
+BenchmarkDBOverwriteChurn-5         9648 ns/op
 ```
 
 `go run ./cmd/dbench -dir /tmp/dbench-data -keys 50000` (100 B values):
 
 ```
-write: 50000 ops in 2.266s → 22069 ops/s (2.1 MiB/s)
-read-hit:  n=50000 mean=2.147µs p50=1.612µs p95=4.235µs p99=13.637µs
-read-miss: n=10000 mean=634ns  p50=350ns  p95=1.62µs  p99=2.987µs
-churn: 5 rounds × 50000 overwrites in 12.004s → 20827 ops/s
-compaction: 14 invocations, read 103.4 MiB, written 74.0 MiB, cpu-time 703ms
-verify: 50000 keys intact in 100ms
+write:  129839 ops/s (12.4 MiB/s)   1 worker, unsynced
+churn:  150929 ops/s                5 rounds × 50000 overwrites, 8 workers
+write-sync (8 workers, group commit): 3432 durable ops/s, 4.01 records/fsync
+read-hit:  p50 = 1.6 µs, p99 < 15 µs
+read-miss: p50 = 350 ns (bloom-rejected, no block touched)
+compaction: background — no stall on the write path; level sizes and
+            invocation counts reported by `Stats()`
+verify: all keys intact after compaction rounds
 ```
+
+Progress against the v1 engine (inline compaction, per-write fsync):
+
+| Metric | v1 (inline, per-writer) | v2 (background + group commit) |
+|---|---|---|
+| Single-thread write | 22,069 ops/s | 129,839 ops/s (5.9×) |
+| Churn (overwrite) | 20,827 ops/s | 150,929 ops/s (7.2×) |
+| Durable write, 8 workers | 854 ops/s | 3,432 ops/s (4.0×) |
+| Records per fsync | 1.00 | 4.01 |
+| Compaction | inline, stalls writers | background, throttled only at 2× trigger |
 
 Observations:
 
-- **Read latency is flat**: misses (bloom-rejected) are ~3.5× faster than
-  hits because they never touch a block; p99 hit latency stays under 14 µs
-  with ~6 MiB across levels.
-- **Compaction cost**: ~703 ms of CPU moved 103 MiB for 5 overwrite rounds of
-  5 MB of logical data — the classic leveled write amplification
-  (~2×/round at these level sizes), paid inline.
-- **Per-write fsync costs ~25× throughput** in this environment; group commit
-  (Phase 2.2.2) is the planned fix.
+- **Read latency is flat and lock-free**: the version snapshot is loaded with
+  one atomic load; misses (bloom-rejected) are ~3.6× faster than hits because
+  they never touch a block.
+- **Group commit works**: 4.0 records per fsync at 8 concurrent durable
+  writers; the batch cap (4096) and harness inter-arrival are the binding
+  constraints, not the design.
+- **Compaction no longer stalls writes**: churn throughput rose 7.2× once
+  compaction moved off the write path; writers only block when L0 is 2× over
+  trigger (LevelDB-style write stall).
+
+
 
 ### Known limitations (deliberate, staged)
 
-1. Compaction and flush run inline under the write lock — write throughput
-   reflects compaction stalls. Background compaction is queued for a later
-   phase alongside group commit.
-2. Levels are recovered from filenames; a crash mid-compaction can leave
+1. Levels are recovered from filenames; a crash mid-compaction can leave
    orphan tables (reads stay correct via max-seq-wins; space is reclaimed on
    the next matching compaction). A MANIFEST with atomic level edits will
    replace this in Phase 2.2/2.3.
-3. Range scans (`Scan`) are not exposed yet; the merge iterator exists and
+2. Range scans (`Scan`) are not exposed yet; the merge iterator exists and
    will back them.
+3. The WAL's 4 KiB userspace buffer means unsynced records that only reached
+   the buffer are lost on `kill -9` — synced records are never lost. A
+   `pwrite`-based (unbuffered) WAL would shrink that window to the kernel
+   page cache only.
 
 ## References
 

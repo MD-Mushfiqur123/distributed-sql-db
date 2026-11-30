@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"fmt"
 	"testing"
+	"time"
 )
 
 func openTestDB(t *testing.T, mutate func(*Options)) (*DB, string) {
@@ -67,8 +68,9 @@ func TestFlushAndReadFromSSTable(t *testing.T) {
 	if err := db.Flush(); err != nil {
 		t.Fatal(err)
 	}
-	if len(db.levels[0]) != 1 {
-		t.Fatalf("expected 1 L0 table, got %d", len(db.levels[0]))
+	v := db.version.Load()
+	if len(v.levels[0]) != 1 {
+		t.Fatalf("expected 1 L0 table, got %d", len(v.levels[0]))
 	}
 	if db.mem.Len() != 0 {
 		t.Fatalf("memtable not cleared: %d", db.mem.Len())
@@ -146,7 +148,10 @@ func TestCompactionDropsShadowedVersions(t *testing.T) {
 			}
 		}
 	}
-	if db.compactions.Invocations == 0 {
+	if !db.waitForCompactions(5 * time.Second) {
+		if err := db.CompactionError(); err != nil {
+			t.Fatalf("background compaction failed: %v", err)
+		}
 		t.Fatal("expected compactions to run")
 	}
 	for i := 0; i < 1000; i++ {
@@ -155,9 +160,10 @@ func TestCompactionDropsShadowedVersions(t *testing.T) {
 			t.Fatalf("key%04d = %q ok=%v err=%v (want round19)", i, v, ok, err)
 		}
 	}
+	_, _, _, comp := db.Stats()
 	t.Logf("compactions=%d read=%dKiB written=%dKiB files dropped=%d created=%d",
-		db.compactions.Invocations, db.compactions.BytesRead>>10, db.compactions.BytesWritten>>10,
-		db.compactions.FilesDropped, db.compactions.FilesCreated)
+		comp.Invocations, comp.BytesRead>>10, comp.BytesWritten>>10,
+		comp.FilesDropped, comp.FilesCreated)
 }
 
 func TestTombstonesExhaustAtBottomLevel(t *testing.T) {
@@ -175,7 +181,7 @@ func TestTombstonesExhaustAtBottomLevel(t *testing.T) {
 	for i := 0; i < 500; i++ {
 		db.Delete([]byte(fmt.Sprintf("k%03d", i)))
 	}
-	for i := 0; i < 64 && len(db.levels[0]) > 0; i++ {
+	for i := 0; i < 64; i++ {
 		if err := db.Flush(); err != nil {
 			t.Fatal(err)
 		}

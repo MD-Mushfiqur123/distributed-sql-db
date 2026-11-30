@@ -86,6 +86,32 @@ func BenchmarkDBReadMiss(b *testing.B) {
 	}
 }
 
+func BenchmarkDBConcurrentWrite(b *testing.B) {
+	benchmarkConcurrent(b, false)
+}
+
+func BenchmarkDBConcurrentWriteSync(b *testing.B) {
+	benchmarkConcurrent(b, true)
+}
+
+func benchmarkConcurrent(b *testing.B, sync bool) {
+	db := benchDB(b, func(o *Options) { o.Sync = sync })
+	val := make([]byte, 100)
+	b.SetBytes(int64(8 + len(val)))
+	b.ResetTimer()
+	b.RunParallel(func(pb *testing.PB) {
+		buf := make([]byte, 8)
+		seq := uint64(0)
+		for pb.Next() {
+			seq++
+			binary.LittleEndian.PutUint64(buf, seq)
+			if err := db.Put(buf, val); err != nil {
+				b.Fatal(err)
+			}
+		}
+	})
+}
+
 func BenchmarkDBOverwriteChurn(b *testing.B) {
 	db := benchDB(b, func(o *Options) { o.MemTableBytes = 256 << 10; o.L0CompactionTrigger = 4 })
 	key := make([]byte, 8)

@@ -6,8 +6,8 @@ A from-scratch distributed SQL database, built flagship-style in phases.
 
 | Phase | Scope | State |
 |---|---|---|
-| 2.1 | LSM storage engine (memtable, SSTable, bloom, compaction, read/write paths, benchmark) | **done** |
-| 2.2 (core) | WAL format, checksums, kill-9 crash recovery | **core done** (group commit + fsync policy tuning pending) |
+| 2.1 | LSM storage engine (memtable, SSTable, bloom, background leveled compaction, lock-free reads, benchmark) | **done** |
+| 2.2 (core) | WAL format, checksums, kill-9 crash recovery, **group commit** (4.0 records/fsync) | **core done** (WAL.md + recovery report pending) |
 | 2.2 | WAL chapter + recovery test report | partial (see STORAGE.md §2.2) |
 | 2.3 | MVCC + transactions | not started |
 | 2.4 | SQL layer: parser → planner → executor | not started |

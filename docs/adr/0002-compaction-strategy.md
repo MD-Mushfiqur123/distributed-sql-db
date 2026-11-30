@@ -57,8 +57,10 @@ multiplier 10×, output files split at 8 MiB.
 - Write amplification: measured ~2× per overwrite round at current level
   sizes (703 ms CPU for 103 MiB rewritten; see STORAGE.md). Mitigations when
   needed: larger base level, larger L0 trigger, or lazy tiered for L0.
-- Compaction currently runs inline with writes; moving it to a background
-  worker (with backpressure) is queued before Phase 2.5.
+- Compaction runs on a background goroutine with LevelDB-style backpressure:
+  writers block on a condition variable once L0 reaches 2× its compaction
+  trigger (see `throttle()` in `internal/lsm/db.go`), so compaction never
+  holds the write lock but cannot drown the engine in L0 files either.
 - A MANIFEST file recording (level, file) edits atomically will replace
   filename-encoded levels when crash windows become unacceptable.
 

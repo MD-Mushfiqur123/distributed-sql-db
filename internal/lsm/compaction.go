@@ -161,33 +161,20 @@ func (m *mergeIter) Next() bool {
 
 func (m *mergeIter) Cur() sstable.Entry { return (*m.h)[0].e }
 
-// maybeCompactLocked runs compactions while any level exceeds its score.
-func (db *DB) maybeCompactLocked() error {
-	for i := 0; i < 64; i++ {
-		lvl := db.pickCompactionLevel()
-		if lvl < 0 {
-			return nil
-		}
-		if err := db.compactLevel(lvl); err != nil {
-			return err
-		}
-	}
-	return nil
-}
-
-// pickCompactionLevel returns the level with the worst score >= 1, or -1.
-func (db *DB) pickCompactionLevel() int {
+// pickCompactionLevel returns, for snapshot v, the level with the worst
+// score >= 1, or -1 when no compaction is due.
+func pickCompactionLevel(v *version, opts Options) int {
 	best, bestScore := -1, 1.0
-	l0Score := float64(len(db.levels[0])) / float64(db.opts.l0Trigger())
+	l0Score := float64(len(v.levels[0])) / float64(opts.l0Trigger())
 	if l0Score >= bestScore {
 		best, bestScore = 0, l0Score
 	}
-	for l := 1; l < db.opts.maxLevels()-1; l++ {
+	for l := 1; l < opts.maxLevels()-1; l++ {
 		size := int64(0)
-		for _, m := range db.levels[l] {
+		for _, m := range v.levels[l] {
 			size += m.size
 		}
-		score := float64(size) / float64(db.levelTarget(l))
+		score := float64(size) / float64(levelTarget(opts, l))
 		if score >= bestScore {
 			best, bestScore = l, score
 		}
@@ -195,33 +182,39 @@ func (db *DB) pickCompactionLevel() int {
 	return best
 }
 
-func (db *DB) levelTarget(level int) int64 {
+func levelTarget(opts Options, level int) int64 {
 	if level <= 1 {
-		return db.opts.BaseLevelBytes
+		return opts.BaseLevelBytes
 	}
-	t := db.opts.BaseLevelBytes
+	t := opts.BaseLevelBytes
 	for i := 1; i < level; i++ {
-		t *= int64(db.opts.LevelMultiplier)
+		t *= int64(opts.LevelMultiplier)
 	}
 	return t
 }
 
-// compactLevel merges inputs from `level` with overlapping files from
-// level+1, writing non-overlapping output files into level+1. Older versions
-// of duplicated keys are dropped; tombstones are dropped only when merging
-// into the bottommost level.
-func (db *DB) compactLevel(level int) error {
+// compactOnce performs at most one compaction against the current version
+// snapshot and publishes the result. All file I/O happens lock-free; only
+// the final version edit takes verMu. Returns whether more compaction work
+// may be pending.
+func (db *DB) compactOnce() (bool, error) {
+	db.compactMu.Lock()
+	defer db.compactMu.Unlock()
+
+	v := db.version.Load()
+	level := pickCompactionLevel(v, db.opts)
+	if level < 0 {
+		return false, nil
+	}
+
 	next := level + 1
 	var inputs []*tableMeta
 	if level == 0 {
-		inputs = append(inputs, db.levels[0]...)
+		inputs = append(inputs, v.levels[0]...)
 	} else {
-		i := db.cp[level] % len(db.levels[level])
-		inputs = append(inputs, db.levels[level][i])
+		i := db.cp[level] % len(v.levels[level])
+		inputs = append(inputs, v.levels[level][i])
 		db.cp[level]++
-	}
-	if len(inputs) == 0 {
-		return nil
 	}
 	lo, hi := inputs[0].minKey, inputs[0].maxKey
 	for _, m := range inputs[1:] {
@@ -233,7 +226,7 @@ func (db *DB) compactLevel(level int) error {
 		}
 	}
 	var overlaps []*tableMeta
-	for _, m := range db.levels[next] {
+	for _, m := range v.levels[next] {
 		if keyCmp(m.maxKey, lo) >= 0 && keyCmp(m.minKey, hi) <= 0 {
 			overlaps = append(overlaps, m)
 		}
@@ -241,8 +234,7 @@ func (db *DB) compactLevel(level int) error {
 
 	var iters []entryIter
 	readBytes := uint64(0)
-	all := append(append([]*tableMeta{}, inputs...), overlaps...)
-	for _, m := range all {
+	for _, m := range append(append([]*tableMeta{}, inputs...), overlaps...) {
 		iters = append(iters, newFileIter(m.reader))
 		readBytes += uint64(m.size)
 	}
@@ -263,9 +255,7 @@ func (db *DB) compactLevel(level int) error {
 		if err != nil {
 			return err
 		}
-		num := db.nextNum
-		db.nextNum++
-		meta, err := db.writeTable(num, next, raw)
+		meta, err := db.writeTable(db.allocNum(), next, raw)
 		if err != nil {
 			return err
 		}
@@ -286,14 +276,14 @@ func (db *DB) compactLevel(level int) error {
 		}
 		if w != nil && int64(outSize) >= db.opts.MaxOutputBytes {
 			if err := flushOut(); err != nil {
-				return err
+				return true, err
 			}
 		}
 		if w == nil {
 			w = &sstable.Writer{}
 		}
 		if err := w.Add(e); err != nil {
-			return err
+			return true, err
 		}
 		if e.Seq > outMaxSeq {
 			outMaxSeq = e.Seq
@@ -301,46 +291,60 @@ func (db *DB) compactLevel(level int) error {
 		outSize += len(e.Key) + len(e.Value) + 16
 	}
 	if m.err != nil {
-		return m.err
+		return true, m.err
 	}
 	if err := flushOut(); err != nil {
-		return err
+		return true, err
 	}
 
-	remove := map[*tableMeta]bool{}
-	for _, mm := range inputs {
-		remove[mm] = true
-	}
-	for _, mm := range overlaps {
-		remove[mm] = true
-	}
-	for l := range db.levels {
-		kept := db.levels[l][:0]
-		for _, meta := range db.levels[l] {
-			if !remove[meta] {
-				kept = append(kept, meta)
-			}
+	inLevel := level
+	inNext := next
+	dropped := len(inputs) + len(overlaps)
+	db.publish(func(cv *version) *version {
+		nv := cv.clone()
+		nv.levels[inLevel] = removeAll(nv.levels[inLevel], inputs)
+		nv.levels[inNext] = removeAll(nv.levels[inNext], overlaps)
+		nv.levels[inNext] = append(nv.levels[inNext], outs...)
+		sortByMinKey(nv.levels[inNext])
+		db.statsMu.Lock()
+		db.compactions.Invocations++
+		db.compactions.BytesRead += readBytes
+		for _, o := range outs {
+			db.compactions.BytesWritten += uint64(o.size)
+			db.compactions.FilesCreated++
 		}
-		db.levels[l] = kept
-	}
-	db.levels[next] = append(db.levels[next], outs...)
-	sort.Slice(db.levels[next], func(i, j int) bool {
-		return keyCmp(db.levels[next][i].minKey, db.levels[next][j].minKey) < 0
+		db.compactions.FilesDropped += uint64(dropped)
+		db.compactions.TotalDuration += time.Since(start)
+		db.statsMu.Unlock()
+		return nv
 	})
-	for _, mm := range inputs {
-		os.Remove(mm.path)
-	}
-	for _, mm := range overlaps {
-		os.Remove(mm.path)
-	}
 
-	db.compactions.Invocations++
-	db.compactions.BytesRead += readBytes
-	for _, o := range outs {
-		db.compactions.BytesWritten += uint64(o.size)
-		db.compactions.FilesCreated++
+	for _, m := range inputs {
+		os.Remove(m.path)
 	}
-	db.compactions.FilesDropped += uint64(len(inputs) + len(overlaps))
-	db.compactions.TotalDuration += time.Since(start)
-	return nil
+	for _, m := range overlaps {
+		os.Remove(m.path)
+	}
+	return true, nil
+}
+
+// removeAll filters metas by identity, preserving order.
+func removeAll(metas, drop []*tableMeta) []*tableMeta {
+	gone := make(map[*tableMeta]bool, len(drop))
+	for _, m := range drop {
+		gone[m] = true
+	}
+	out := metas[:0]
+	for _, m := range metas {
+		if !gone[m] {
+			out = append(out, m)
+		}
+	}
+	return out
+}
+
+func sortByMinKey(metas []*tableMeta) {
+	sort.Slice(metas, func(i, j int) bool {
+		return keyCmp(metas[i].minKey, metas[j].minKey) < 0
+	})
 }
