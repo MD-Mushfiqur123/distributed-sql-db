@@ -7,13 +7,12 @@ A from-scratch distributed SQL database, built flagship-style in phases.
 | Phase | Scope | State |
 |---|---|---|
 | 2.1 | LSM storage engine (memtable, SSTable, bloom, background leveled compaction, lock-free reads, **range scans**, optional block compression, benchmark) | **done** |
-| 2.2 (core) | WAL format, checksums, kill-9 crash recovery, **group commit** (4.0 records/fsync) | **core done** (WAL.md + recovery report pending) |
-| 2.2 | WAL chapter + recovery test report | partial (see STORAGE.md §2.2) |
+| 2.2 | WAL + crash recovery: CRC records, group commit (4.0 records/fsync), kill-9 zero-loss proof | **done** (see docs/WAL.md) |
 | 2.3 | MVCC + transactions (version chains, snapshot/serializable isolation, GC, conflict detection) | **done** (see docs/MVCC.md) |
 | 2.4 | SQL layer: parser → planner → executor (SELECT/JOIN/GROUP BY/HAVING/ORDER BY/LIMIT, EXPLAIN) | **done** (see docs/SQL.md) |
 | 2.5 | Raft consensus: election, replication, snapshots, 3-node KV, partition/kill tests, linearizability checker | **done** (see docs/RAFT.md) |
 | 2.6 | Distributed: hash sharding over Raft groups, 2PC (presumed abort), fault injection, Jepsen-style nemesis test | **done** (see docs/DISTRIBUTED.md) |
-| 2.7 | Architecture docs, blog, benchmarks | STORAGE.md + 2 ADRs done |
+| 2.7 | ARCHITECTURE.md, 5 ADRs, 2 blog posts, benchmark + fault-test reports | **done** (talk/slides deferred) |
 
 ## Layout
 
@@ -33,6 +32,9 @@ STORAGE.md          storage engine design + benchmark report
 docs/SQL.md         SQL layer design + semantics
 docs/RAFT.md        Raft design + partition/kill/linearizability test report
 docs/DISTRIBUTED.md sharding + 2PC design, fault-injection & consistency report
+docs/WAL.md         WAL design + crash-recovery test report
+ARCHITECTURE.md     layer map, data flow, guarantees
+docs/blog/          write-ups: building it + Raft from scratch
 MVCC.md             MVCC + isolation docs
 ```
 
