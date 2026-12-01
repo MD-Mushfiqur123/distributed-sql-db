@@ -96,6 +96,8 @@ func (nt *Network) Call(from, to NodeID, method string, args, reply any) bool {
 	switch method {
 	case "RequestVote":
 		n.HandleRequestVote(args.(*RequestVoteArgs), reply.(*RequestVoteReply))
+	case "PreVote":
+		n.HandlePreVote(args.(*PreVoteArgs), reply.(*PreVoteReply))
 	case "AppendEntries":
 		n.HandleAppendEntries(args.(*AppendEntriesArgs), reply.(*AppendEntriesReply))
 	case "InstallSnapshot":

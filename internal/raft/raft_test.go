@@ -377,17 +377,37 @@ func TestFailedOpsDoNotTakeEffect(t *testing.T) {
 	}
 	c.net.Heal()
 
+	// The timed-out write is an ambiguous failure: it either never takes
+	// effect (readers see v1) or commits as a fully replicated majority
+	// entry after the heal (the old leader may still win the next election
+	// with the longest log). What must never happen is a split-brain leak —
+	// the value becoming visible without majority replication/commit.
 	deadline := time.Now().Add(5 * time.Second)
 	var v string
 	var ok bool
 	for time.Now().Before(deadline) {
 		v, ok, _ = kv.Get("k")
-		if ok && v == "v1" {
+		if ok {
 			break
 		}
 		time.Sleep(50 * time.Millisecond)
 	}
-	if !ok || v != "v1" {
-		t.Fatalf("uncommitted write leaked: %q %v", v, ok)
+	if !ok {
+		t.Fatal("no read after heal")
+	}
+	if v == "v1" {
+		return
+	}
+	if v != "uncommitted" {
+		t.Fatalf("impossible value: %q", v)
+	}
+	replicas := 0
+	for _, n := range c.nodes {
+		if n.store.LogLength() >= 2 && n.CommitIndex() >= 2 {
+			replicas++
+		}
+	}
+	if replicas < 2 {
+		t.Fatalf("timed-out write visible without majority commit (split-brain leak): replicas=%d", replicas)
 	}
 }

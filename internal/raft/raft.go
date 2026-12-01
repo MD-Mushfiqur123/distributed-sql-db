@@ -71,6 +71,25 @@ type RequestVoteReply struct {
 	VoteGranted bool
 }
 
+// ---------- RPC: PreVote (dissertation §9.6) ----------
+
+// PreVoteArgs is the disruptive-server probe: a candidate asks whether a real
+// election would succeed BEFORE incrementing its term. Term carries
+// currentTerm+1 as the hypothetical term, never a committed one.
+type PreVoteArgs struct {
+	Term         uint64
+	CandidateID  NodeID
+	LastLogIndex uint64
+	LastLogTerm  uint64
+}
+
+// PreVoteReply.Term echoes the receiver's CURRENT term — the receiver never
+// adopts the probe's term and never persists anything on this RPC.
+type PreVoteReply struct {
+	Term        uint64
+	VoteGranted bool
+}
+
 // ---------- RPC: AppendEntries ----------
 
 type AppendEntriesArgs struct {
@@ -80,6 +99,9 @@ type AppendEntriesArgs struct {
 	PrevLogTerm  uint64
 	LeaderCommit uint64
 	Entries      []LogEntry
+	// BarrierGen tags this heartbeat as the leadership-confirmation round for
+	// a ReadIndex barrier (§6.4); 0 = plain replication round.
+	BarrierGen uint64
 }
 
 type AppendEntriesReply struct {
@@ -101,6 +123,16 @@ type InstallSnapshotArgs struct {
 
 type InstallSnapshotReply struct {
 	Term uint64
+}
+
+// readBarrier tracks one in-flight ReadIndex leadership confirmation. The
+// leader counts AppendEntries acks in its CURRENT term; a majority proves it
+// still leads, so serving reads up to readIndex stays linearizable.
+type readBarrier struct {
+	readIndex uint64
+	acks      map[NodeID]bool
+	done      chan struct{}
+	ok        bool
 }
 
 // ApplyMsg is delivered on applyCh for every entry the node commits.
@@ -274,6 +306,22 @@ type Node struct {
 	matchIndex  map[NodeID]uint64
 
 	lastElection time.Time
+	// lastContact is the last time this node heard from a valid leader or
+	// granted a vote. Pre-vote receivers require it to be stale by
+	// minElectionTO before granting (§9.6).
+	lastContact time.Time
+
+	// preVote: a probe round is in flight (no term bump yet).
+	preVote bool
+
+	// ReadIndex barriers in flight, keyed by generation.
+	barrierGen uint64
+	barriers   map[uint64]*readBarrier
+
+	// CheckQuorum (etcd): last successful contact per peer while leading,
+	// and when leadership started (grace before quorum checks bite).
+	peerContact  map[NodeID]time.Time
+	becameLeader time.Time
 
 	stopCh  chan struct{}
 	stopped bool
@@ -284,15 +332,17 @@ type Node struct {
 // reused across Stop/Restart cycles (simulating durable disk state).
 func Start(id NodeID, peers []NodeID, store *Storage, transport Transport, applyCh chan<- ApplyMsg) *Node {
 	n := &Node{
-		id:        id,
-		peers:     peers,
-		transport: transport,
-		store:     store,
-		applyCh:   applyCh,
-		votedFor:  NoLeader,
-		leader:    NoLeader,
-		stopCh:    make(chan struct{}),
-		rng:       rand.New(rand.NewSource(time.Now().UnixNano() + int64(id))),
+		id:          id,
+		peers:       peers,
+		transport:   transport,
+		store:       store,
+		applyCh:     applyCh,
+		votedFor:    NoLeader,
+		leader:      NoLeader,
+		lastContact: time.Now(),
+		barriers:    map[uint64]*readBarrier{},
+		stopCh:      make(chan struct{}),
+		rng:         rand.New(rand.NewSource(time.Now().UnixNano() + int64(id))),
 	}
 	n.mu.Lock()
 	n.currentTerm = store.currentTerm()
@@ -333,6 +383,8 @@ func (n *Node) Restart() {
 	n.stopped = false
 	n.state = Follower
 	n.lastElection = time.Now()
+	n.lastContact = time.Now()
+	n.preVote = false
 	rngSeed := time.Now().UnixNano() + int64(n.id)
 	n.rng = rand.New(rand.NewSource(rngSeed))
 	n.mu.Unlock()
@@ -363,14 +415,91 @@ func (n *Node) ticker() {
 		n.mu.Lock()
 		switch n.state {
 		case Leader:
-			// Replicators send heartbeats; nothing to do here.
+			// CheckQuorum (etcd): a leader that cannot reach a majority
+			// within an election timeout steps down, so a partitioned stale
+			// leader stops acting as one (companion of §9.6 pre-vote).
+			if time.Since(n.becameLeader) > maxElectionTO {
+				fresh := 1
+				for _, t := range n.peerContact {
+					if time.Since(t) <= maxElectionTO {
+						fresh++
+					}
+				}
+				if fresh < len(n.peers)/2+1 {
+					n.stepDownLocked(n.currentTerm)
+				}
+			}
 		default:
-			if !time.Now().Before(n.electionDeadline()) {
-				n.startElectionLocked()
+			if !time.Now().Before(n.electionDeadline()) && !n.preVote {
+				n.startPreVoteLocked()
 			}
 		}
 		n.mu.Unlock()
 	}
+}
+
+// startPreVoteLocked requires n.mu held; runs one §9.6 probe round. Unlike
+// startElectionLocked it never increments currentTerm, never persists state,
+// and never changes role: an isolated node probing into a partition stays
+// frozen, so it cannot disrupt a healthy majority on rejoin.
+func (n *Node) startPreVoteLocked() {
+	n.preVote = true
+	baseTerm := n.currentTerm
+	probeTerm := baseTerm + 1
+	n.lastElection = time.Now()
+	lastIdx, lastTerm := n.store.lastInfo()
+	peers := append([]NodeID(nil), n.peers...)
+	me := n.id
+	tr := n.transport
+	n.mu.Unlock()
+
+	var wg sync.WaitGroup
+	var vmu sync.Mutex
+	grants := 1 // this node pre-grants itself, mirroring §5.2 vote counting
+	for _, p := range peers {
+		if p == me {
+			continue
+		}
+		wg.Add(1)
+		go func(p NodeID) {
+			defer wg.Done()
+			args := &PreVoteArgs{Term: probeTerm, CandidateID: me, LastLogIndex: lastIdx, LastLogTerm: lastTerm}
+			reply := &PreVoteReply{}
+			if tr.Call(me, p, "PreVote", args, reply) {
+				n.mu.Lock()
+				// reply.Term is the receiver's real current term: adopting a
+				// higher one is mandatory (it exists in the cluster).
+				if reply.Term > n.currentTerm {
+					n.stepDownLocked(reply.Term)
+					n.preVote = false
+				}
+				n.mu.Unlock()
+				if reply.VoteGranted && reply.Term < probeTerm {
+					vmu.Lock()
+					grants++
+					vmu.Unlock()
+				}
+			}
+		}(p)
+	}
+	done := make(chan struct{})
+	go func() { wg.Wait(); close(done) }()
+	go func() {
+		select {
+		case <-done:
+		case <-time.After(maxElectionTO):
+		}
+		n.mu.Lock()
+		vmu.Lock()
+		n.preVote = false
+		if n.currentTerm == baseTerm && grants >= len(peers)/2+1 {
+			// Majority pre-granted: run the real election now (§5.2).
+			n.startElectionLocked()
+		}
+		vmu.Unlock()
+		n.mu.Unlock()
+	}()
+	n.mu.Lock()
 }
 
 // startElectionLocked requires n.mu held; spawns vote requests and finishes
@@ -438,6 +567,14 @@ func (n *Node) becomeLeaderLocked() {
 	n.leader = n.id
 	n.nextIndex = map[NodeID]uint64{}
 	n.matchIndex = map[NodeID]uint64{}
+	n.peerContact = map[NodeID]time.Time{}
+	now := time.Now()
+	n.becameLeader = now
+	for _, p := range n.peers {
+		if p != n.id {
+			n.peerContact[p] = now
+		}
+	}
 	lastIdx, _ := n.store.lastInfo()
 	for _, p := range n.peers {
 		if p != n.id {
@@ -463,6 +600,18 @@ func (n *Node) stepDownLocked(term uint64) {
 	n.state = Follower
 	n.store.setCurrentTerm(term, NoLeader)
 	n.lastElection = time.Now()
+	n.preVote = false
+	n.cancelBarriersLocked()
+}
+
+// cancelBarriersLocked fails every pending ReadIndex barrier: leadership is
+// gone, so none of them may resolve ok.
+func (n *Node) cancelBarriersLocked() {
+	for gen, rb := range n.barriers {
+		rb.ok = false
+		close(rb.done)
+		delete(n.barriers, gen)
+	}
 }
 
 // ---------- RPC handlers (invoked by the Transport) ----------
@@ -487,6 +636,34 @@ func (n *Node) HandleRequestVote(args *RequestVoteArgs, reply *RequestVoteReply)
 		n.votedFor = args.CandidateID
 		n.store.setCurrentTerm(n.currentTerm, n.votedFor)
 		n.lastElection = time.Now()
+		n.lastContact = time.Now()
+		reply.VoteGranted = true
+	}
+}
+
+// HandlePreVote implements the §9.6 receiver side: grant only when the
+// probe's term beats ours, we have NOT heard from a leader within
+// minElectionTO, and the candidate's log is at least as up-to-date (§5.4.1
+// restriction). The receiver never adopts the probe's term, never persists
+// anything, and never resets its election timer — this is what keeps an
+// isolated node from disrupting the cluster on rejoin.
+func (n *Node) HandlePreVote(args *PreVoteArgs, reply *PreVoteReply) {
+	n.mu.Lock()
+	defer n.mu.Unlock()
+	reply.VoteGranted = false
+	reply.Term = n.currentTerm
+	if args.Term <= n.currentTerm {
+		return
+	}
+	if n.state != Follower {
+		return
+	}
+	if time.Since(n.lastContact) < minElectionTO {
+		return
+	}
+	lastIdx, lastTerm := n.store.lastInfo()
+	if args.LastLogTerm > lastTerm ||
+		(args.LastLogTerm == lastTerm && args.LastLogIndex >= lastIdx) {
 		reply.VoteGranted = true
 	}
 }
@@ -509,6 +686,7 @@ func (n *Node) HandleAppendEntries(args *AppendEntriesArgs, reply *AppendEntries
 	n.state = Follower
 	n.leader = args.LeaderID
 	n.lastElection = time.Now()
+	n.lastContact = time.Now()
 
 	lastIdx, _ := n.store.lastInfo()
 	if args.PrevLogIndex > lastIdx {
@@ -570,6 +748,7 @@ func (n *Node) HandleInstallSnapshot(args *InstallSnapshotArgs, reply *InstallSn
 	n.state = Follower
 	n.leader = args.LeaderID
 	n.lastElection = time.Now()
+	n.lastContact = time.Now()
 
 	if args.LastIncludedIndex <= n.commitIndex {
 		return
@@ -642,10 +821,12 @@ func (n *Node) replicator(p NodeID) {
 		prevIdx := ni - 1
 		prevTerm, _ := n.store.termAt(prevIdx)
 		entries := n.store.entriesFrom(ni, maxBatchEntries)
+		barrierGen := n.barrierGen
 		args := &AppendEntriesArgs{
 			Term: n.currentTerm, LeaderID: n.id,
 			PrevLogIndex: prevIdx, PrevLogTerm: prevTerm,
 			LeaderCommit: n.commitIndex, Entries: entries,
+			BarrierGen: barrierGen,
 		}
 		n.mu.Unlock()
 
@@ -658,6 +839,11 @@ func (n *Node) replicator(p NodeID) {
 				continue
 			}
 			if n.state == Leader && n.currentTerm == args.Term {
+				n.peerContact[p] = time.Now()
+				// The follower answered in our current term: this ack doubles
+				// as §6.4 leadership confirmation for every ReadIndex barrier
+				// pending when the round was sent.
+				n.ackBarriersLocked(barrierGen, p)
 				if reply.Success {
 					if reply.MatchIndex > n.matchIndex[p] {
 						n.matchIndex[p] = reply.MatchIndex
@@ -701,6 +887,71 @@ func (n *Node) advanceCommitLocked() {
 			return
 		}
 	}
+}
+
+// ackBarriersLocked records peer p's current-term ack for every barrier with
+// generation <= gen (the round sent at that generation reflects the log state
+// those barriers were created against). A majority closes the barrier ok.
+func (n *Node) ackBarriersLocked(gen uint64, p NodeID) {
+	if gen == 0 {
+		return
+	}
+	majority := len(n.peers)/2 + 1
+	for g, rb := range n.barriers {
+		if g > gen || rb.ok {
+			continue
+		}
+		rb.acks[p] = true
+		if len(rb.acks) >= majority {
+			rb.ok = true
+			close(rb.done)
+			delete(n.barriers, g)
+		}
+	}
+}
+
+// ReadBarrier implements the §6.4 read-only request protocol: capture
+// commitIndex as readIndex, then confirm leadership with a round of
+// AppendEntries to a majority IN THE CURRENT TERM. ok=false means leadership
+// could not be confirmed within timeout — the caller must not serve a read.
+func (n *Node) ReadBarrier(timeout time.Duration) (uint64, bool) {
+	n.mu.Lock()
+	if n.state != Leader || n.stopped || n.commitIndex == 0 {
+		n.mu.Unlock()
+		return 0, false
+	}
+	readIndex := n.commitIndex
+	n.barrierGen++
+	gen := n.barrierGen
+	rb := &readBarrier{
+		readIndex: readIndex,
+		acks:      map[NodeID]bool{n.id: true},
+		done:      make(chan struct{}),
+	}
+	n.barriers[gen] = rb
+	if len(rb.acks) >= len(n.peers)/2+1 {
+		rb.ok = true
+		close(rb.done)
+		delete(n.barriers, gen)
+		n.mu.Unlock()
+		return readIndex, true
+	}
+	n.mu.Unlock()
+
+	select {
+	case <-rb.done:
+		n.mu.Lock()
+		delete(n.barriers, gen)
+		n.mu.Unlock()
+		if rb.ok {
+			return readIndex, true
+		}
+	case <-time.After(timeout):
+		n.mu.Lock()
+		delete(n.barriers, gen)
+		n.mu.Unlock()
+	}
+	return 0, false
 }
 
 // ---------- apply ----------
@@ -790,6 +1041,14 @@ func (n *Node) CommitIndex() uint64 {
 	n.mu.Lock()
 	defer n.mu.Unlock()
 	return n.commitIndex
+}
+
+// LogLength reports the logical last log index (sentinel-aware; tests and
+// monitoring use it to verify that reads bypass the log).
+func (s *Storage) LogLength() uint64 {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.log[0].Index + uint64(len(s.log)) - 1
 }
 
 // Snapshot compacts the log up to index with the given state-machine bytes

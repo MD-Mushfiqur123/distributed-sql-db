@@ -54,10 +54,12 @@ snapshot carries `LastIncludedIndex/Term` and arbitrary state-machine bytes.
 
 ### Client semantics (`raft/kv.go`)
 
-- Every operation — **including reads** — is appended to the Raft log, so all
-  operations serialize through committed log order. This is the simplest
-  linearizable read scheme (§8); ReadIndex/lease reads are the optimized
-  alternatives, deliberately not taken here.
+- **Writes** are appended to the Raft log, so all writes serialize through
+  committed log order.
+- **Reads take the ReadIndex fast path** (§6.4, below) and fall back to the
+  log-based scheme (§8) when the leadership barrier fails. Earlier every
+  read — including point lookups — cost one log entry, fsync pressure, and
+  a full commit round trip.
 - Waiters poll a per-node `results` map keyed by log index. A result is
   trusted only if `storedTerm == termAtAppendTime` — a leader that loses
   an election and has its entry overwritten can never serve a stale result
@@ -75,6 +77,62 @@ non-communicating partitions, `Heal` restores them, `SetLatency` adds delay,
 and calls to stopped nodes return immediately with failure — the same levers
 Jepsen-style tests use, at reduced fidelity.
 
+### Pre-Vote (§9.6, Ongaro dissertation) — `startPreVoteLocked` / `HandlePreVote`
+
+The disruptive-server problem: a node cut off from the majority runs repeated
+real elections, increments its persistent `currentTerm` each time, and on
+rejoin forces the healthy leader to step down (its stale-but-higher term wins
+the term comparison). The fix, from §9.6 of Ongaro's dissertation and used by
+etcd (`PreVote` + `CheckQuorum`):
+
+1. When the election timer fires, the node first runs a **probe round**: it
+   sends `PreVote` (hypothetical term = `currentTerm+1`) to every peer
+   **without incrementing its own term, without persisting anything, and
+   without changing role**.
+2. A receiver grants only if (a) the probe's term beats its own, (b) it has
+   **not heard from a valid leader within `minElectionTO`** (`lastContact`
+   tracking — a healthy follower denies the probe), and (c) the candidate's
+   log is at least as up-to-date (the same §5.4.1 restriction as real votes).
+3. Only after a majority of pre-grants does `startElectionLocked` run the
+   real (§5.2) election. A prober learning a higher real term in a reply
+   adopts it via `stepDownLocked`.
+
+Result: an isolated node's term stays **frozen**; rejoining cannot disturb
+the majority. Note the strict improvement over the naive scheme is for the
+isolated-single-node case: a minority of ≥2 mutually-granting nodes can
+still escalate, which is why pre-vote ships together with CheckQuorum.
+
+### CheckQuorum (leader stepdown) — ticker, `peerContact`
+
+The etcd companion of pre-vote: a leader records `peerContact[p]` on every
+current-term AppendEntries reply, and the ticker steps the leader down if it
+has not heard from a majority within an election timeout (with a grace period
+of one timeout after `becomeLeaderLocked`). A partitioned stale leader stops
+acting as a leader instead of silently accumulating uncommitted entries.
+
+### ReadIndex reads (§6.4) — `Node.ReadBarrier` / `KV.readLocal`
+
+Previously every `Get` was a logged command: one log entry + commit round
+trip per read. Now:
+
+1. The leader captures `readIndex = commitIndex` and opens a **read barrier**
+   (generation counter, in-flight map).
+2. Every replication round tags its `AppendEntries` with the current barrier
+   generation; a follower's reply in the leader's **current term** acks all
+   barriers pending when the round was sent. A majority of current-term acks
+   proves the leader is still the legitimate leader — this is precisely the
+   §6.4 leadership confirmation, generation-tracked so stale in-flight acks
+   from a previous incarnation never count.
+3. The KV service tracks its own `applied` index in `applyLoop` (the node's
+   `lastApplied` is bumped when a message is *sent* to the apply channel, so
+   it cannot gate reads) and serves the read only once `applied >= readIndex`.
+4. On barrier failure — lost leadership, partition, no quorum — `Get` falls
+   back to the original log-based read, which re-routes to the real leader.
+   Step-down (`stepDownLocked`) cancels all pending barriers so a deposed
+   leader can never resolve one `ok`.
+
+Lease reads (clock-based, no round trip) remain out of scope on purpose.
+
 ## Safety properties exercised
 
 | Property | Where enforced | Test |
@@ -83,6 +141,9 @@ Jepsen-style tests use, at reduced fidelity.
 | Log matching | `PrevLogIndex/Term` check + conflict backoff | `TestReplicationAllNodes` |
 | Leader completeness (§5.4.2) | commit requires `termAt(N)==currentTerm` | `TestPartitionMinorityNoProgress` |
 | No split-brain writes | quorum-gated commit | `TestFailedOpsDoNotTakeEffect` |
+| Disruption-free rejoin (§9.6) | PreVote probe, frozen term | `TestPreVoteIsolatedNodeNoDisruption` |
+| Reads need live quorum (§6.4) | ReadBarrier majority ack in current term | `TestReadIndexStaleLeaderServesNothing` |
+| Stale leader steps down | CheckQuorum tick | `TestPartitionMinorityNoProgress` |
 | State-machine safety | single ordered `applier` + index+term keyed results | `TestLinearizabilityConcurrentOps` |
 | Snapshot/restore | sentinel replacement + InstallSnapshot | `TestSnapshotAndLogCompaction` |
 
@@ -118,17 +179,36 @@ repeated 3×, plus the partition/linearizability subset 6×+ consecutively).
      before its invocation (false accept of an impossible ordering), and
   2. the pre-history state (`x=init`) was not seeded, so legal reads of the
      seed value looked like violations.
+- **Pre-Vote isolation** (`TestPreVoteIsolatedNodeNoDisruption`): a follower
+  is partitioned off for ~4-8 election timeouts, then the cluster heals.
+  Asserted: the isolated node's term is **frozen** (was the exact failure
+  mode before pre-vote — it would have climbed one term per election
+  timeout), the leader's term never moved, the majority kept committing, and
+  the rejoining node caught up without forcing any election.
+- **ReadIndex log bypass** (`TestReadIndexReadsSkipLog`): 25 reads after a
+  write leave the leader's log length and commit index **byte-identical** —
+  reads no longer append entries (previously each read was a log command).
+- **ReadIndex stale leader** (`TestReadIndexStaleLeaderServesNothing`): the
+  isolated leader cannot complete a read barrier (no majority ack); a client
+  routed at it observes the majority's overwrite, never a stale value.
 - **Unconfirmed writes** (`TestFailedOpsDoNotTakeEffect`): a write pinned to
   an isolated leader never becomes visible after healing; the pre-partition
-  value is still read.
+  value is still read. *Semantics note found during this phase:* with
+  pre-vote, a timed-out write is an ambiguous RPC failure — it may commit
+  legitimately after the heal if the old leader (whose log is longest) wins
+  the next election. The test now accepts either "no effect" or "fully
+  majority-replicated + committed", and rejects only a split-brain leak
+  (visible without majority commit). Before pre-vote this test passed only
+  by accident: the isolated node's disruptive term bumps happened to
+  guarantee the old leader lost every post-heal election.
 
 ## Limitations (deliberate)
 
 - Single `Node` mutex serializes RPC handling; per-node goroutines
   (ticker/replicator/applier) keep the critical sections short.
-- Reads via log append cost one round-trip + disk write per read;
-  ReadIndex/lease reads are future work.
-- Membership changes (§6), pre-vote, and leader-lease are not implemented.
+- Leader-lease reads (clock-based, zero round trip) are not implemented;
+  every read still pays one quorum heartbeat round.
+- Membership changes (§6) are not implemented.
 - The transport is in-memory; real TCP/TLS transport arrives with Phase 2.6.
 
 ## References
@@ -137,4 +217,6 @@ repeated 3×, plus the partition/linearizability subset 6×+ consecutively).
   Algorithm* (section numbers above refer to this paper)
 - raft.github.io — spec + visualization
 - Lamport, *Paxos Made Simple* (comparison; see ADR-0004)
-- etcd/raft — conflict-index backoff provenance
+- Ongaro, *Consensus: Bridging Theory and Practice* (dissertation) — §9.6
+  pre-vote, §6.4 read-only requests
+- etcd/raft — conflict-index backoff, PreVote+CheckQuorum pairing provenance

@@ -64,10 +64,11 @@ type result struct {
 	ok   bool
 }
 
-// KV is a linearizable key/value service on top of one Raft node. Every
-// operation (including reads) is appended to the Raft log, so results are
-// serialized through committed log order — the simplest linearizable read
-// scheme (§8; ReadIndex/lease reads are the optimized alternatives).
+// KV is a linearizable key/value service on top of one Raft node. Writes go
+// through the log; reads take the ReadIndex fast path (§6.4) — the leader
+// confirms its leadership with a quorum heartbeat round, waits until the
+// state machine has applied readIndex, then serves from local state — and
+// fall back to the log-based scheme (§8) when the barrier fails.
 //
 // Waiters are registered against an apply-result map rather than a future
 // channel: the entry may commit and apply before the client starts waiting,
@@ -76,6 +77,7 @@ type KV struct {
 	self    *Node
 	mu      sync.Mutex
 	m       map[string]string
+	applied uint64
 	results map[uint64]result
 	applyCh <-chan ApplyMsg
 	cluster *Cluster
@@ -110,6 +112,7 @@ func (kv *KV) applyLoop() {
 			if json.Unmarshal(msg.Snapshot, &m) == nil {
 				kv.m = m
 			}
+			kv.applied = msg.SnapshotIndex
 		case msg.CommandValid:
 			var cmd Command
 			if json.Unmarshal(msg.Command, &cmd) == nil {
@@ -123,6 +126,7 @@ func (kv *KV) applyLoop() {
 				}
 				_, ok := kv.m[cmd.Key]
 				kv.results[msg.Index] = result{term: msg.Term, val: kv.m[cmd.Key], ok: ok}
+				kv.applied = msg.Index
 				if len(kv.results) > 4096 {
 					for idx := range kv.results {
 						if idx < msg.Index-2048 {
@@ -206,9 +210,44 @@ func (kv *KV) Delete(k string) error {
 	return err
 }
 
-// Get reads a key through the log (linearizable).
+// Get reads a key linearizably: ReadIndex fast path first (no log entry, no
+// disk write), falling back to the log-based scheme when the leadership
+// barrier fails (partition, lost leadership, no quorum).
 func (kv *KV) Get(k string) (string, bool, error) {
+	if v, ok, err := kv.readLocal(k); err == nil {
+		return v, ok, nil
+	}
 	return kv.execute(Command{Op: "get", Key: k})
+}
+
+// readLocal serves a read on the current leader via the §6.4 ReadIndex
+// protocol: ReadBarrier confirms quorum leadership at readIndex = commitIndex,
+// then the caller waits until the state machine has applied readIndex before
+// touching local state. Any failure returns an error so Get can fall back.
+func (kv *KV) readLocal(k string) (string, bool, error) {
+	leader := kv.cluster.leaderKV()
+	if leader == nil {
+		return "", false, fmt.Errorf("raft: no leader")
+	}
+	readIndex, ok := leader.self.ReadBarrier(500 * time.Millisecond)
+	if !ok {
+		return "", false, fmt.Errorf("raft: read barrier failed")
+	}
+	deadline := time.Now().Add(2 * time.Second)
+	for {
+		leader.mu.Lock()
+		applied := leader.applied
+		if applied >= readIndex {
+			v, have := leader.m[k]
+			leader.mu.Unlock()
+			return v, have, nil
+		}
+		leader.mu.Unlock()
+		if time.Now().After(deadline) {
+			return "", false, fmt.Errorf("raft: read index wait timed out (applied %d < %d)", applied, readIndex)
+		}
+		time.Sleep(2 * time.Millisecond)
+	}
 }
 
 // Close stops the apply loop (tests).
