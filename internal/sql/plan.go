@@ -25,14 +25,20 @@ func (e *Engine) planSelect(s *SelectStmt) (operator, []string, []Expr, error) {
 	env := newEnv()
 	env.addTable(alias, base)
 
-	left := &tableScanOp{e: e, t: base, env: singleEnv(base, alias)}
+	left := operator(&tableScanOp{e: e, t: base, env: singleEnv(base, alias)})
 	if s.Where != nil && len(s.Joins) == 0 {
 		if err := walkRefs(s.Where, env); err != nil {
 			return nil, nil, nil, err
 		}
-		left.filter = s.Where
+		// Point-lookup fast path: `pk = lit` is one GetLatest on the row
+		// key — never a scan.
+		if pk, ok := pkEqLit(base, s.Where); ok {
+			left = &pointLookupOp{e: e, t: base, pk: pk, env: singleEnv(base, alias)}
+		} else {
+			left = e.planScan(s, base, env, alias)
+		}
 	}
-	plan := operator(left)
+	plan := left
 
 	tables := []*Table{base}
 	aliases := []string{alias}
@@ -96,6 +102,28 @@ func (e *Engine) planSelect(s *SelectStmt) (operator, []string, []Expr, error) {
 		return nil, nil, nil, err
 	}
 	return plan, cols, nil, nil
+}
+
+// planScan picks the single-table access path by cost: PointGet is chosen
+// earlier (pk = lit); here an index range scan wins when the range touches
+// no more than ~25% of the table (idxEst*4 <= rows — the classic rule of
+// thumb that models the per-entry point-lookup overhead); otherwise a
+// filtered SeqScan.
+func (e *Engine) planScan(s *SelectStmt, base *Table, env *env, alias string) operator {
+	rows := e.tableStats(base).Rows
+	if idx, col := findIndexFor(base, s.Where); idx != nil {
+		lo, hi, residual := extractIndexBounds(s.Where, col)
+		idxEst := e.estimateIndexRows(base, idx, lo, hi)
+		if idxEst*4 <= rows {
+			return &indexScanOp{
+				e: e, t: base, idx: idx,
+				lo: lo, hi: hi,
+				env: singleEnv(base, alias), filter: residual,
+				estRows: idxEst,
+			}
+		}
+	}
+	return &tableScanOp{e: e, t: base, env: singleEnv(base, alias), filter: s.Where, estRows: e.estimateRows(base, s.Where)}
 }
 
 // planGrouped wires Aggregate -> Sort -> Project -> Limit. The aggregate

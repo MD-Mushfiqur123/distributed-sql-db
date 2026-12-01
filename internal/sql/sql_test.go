@@ -238,7 +238,7 @@ func TestExplainShape(t *testing.T) {
 		t.Fatalf("root should be Limit:\n%s", plan)
 	}
 	joined := strings.Join(lines, "\n")
-	for _, want := range []string{"Sort(salary DESC)", "Project(name)", "SeqScan(emp) [Filter((dept = 1))]"} {
+	for _, want := range []string{"Sort(salary DESC)", "Project(name)", "SeqScan(emp) est="} {
 		if !strings.Contains(joined, want) {
 			t.Fatalf("plan missing %q:\n%s", want, plan)
 		}

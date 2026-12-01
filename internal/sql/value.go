@@ -116,6 +116,9 @@ func eval(e Expr, env *env, row Row) (Value, error) {
 		}
 		switch x.Op {
 		case "NOT":
+			if v == nil {
+				return nil, nil
+			}
 			if b, ok := v.(bool); ok {
 				return !b, nil
 			}
@@ -163,20 +166,34 @@ func evalBool(e Expr, env *env, row Row) (bool, error) {
 
 func evalBin(op string, l, r Value) (Value, error) {
 	switch op {
-	case "AND":
+	case "AND", "OR":
 		lb, lok := l.(bool)
 		rb, rok := r.(bool)
-		if !lok || !rok {
-			return nil, fmt.Errorf("sql: AND requires BOOL operands")
+		if (l != nil && !lok) || (r != nil && !rok) {
+			return nil, fmt.Errorf("sql: %s requires BOOL operands", op)
 		}
-		return lb && rb, nil
-	case "OR":
-		lb, lok := l.(bool)
-		rb, rok := r.(bool)
-		if !lok || !rok {
-			return nil, fmt.Errorf("sql: OR requires BOOL operands")
+		if op == "AND" {
+			if lok && !lb {
+				return false, nil
+			}
+			if rok && !rb {
+				return false, nil
+			}
+			if !lok || !rok {
+				return nil, nil
+			}
+			return true, nil
 		}
-		return lb || rb, nil
+		if lok && lb {
+			return true, nil
+		}
+		if rok && rb {
+			return true, nil
+		}
+		if !lok || !rok {
+			return nil, nil
+		}
+		return false, nil
 	}
 	if l == nil || r == nil {
 		return nil, nil

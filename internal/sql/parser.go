@@ -214,7 +214,7 @@ func (p *parser) parseSelect() (Stmt, error) {
 
 func isKeyword(w string) bool {
 	switch strings.ToUpper(w) {
-	case "JOIN", "ON", "WHERE", "GROUP", "ORDER", "LIMIT", "AS", "BY", "AND", "OR", "HAVING", "DESC", "ASC":
+	case "JOIN", "ON", "WHERE", "GROUP", "ORDER", "LIMIT", "AS", "BY", "AND", "OR", "HAVING", "DESC", "ASC", "INDEX", "UNIQUE":
 		return true
 	}
 	return false
@@ -358,6 +358,15 @@ func (p *parser) parseCreate() (Stmt, error) {
 	if err := p.expect("CREATE"); err != nil {
 		return nil, err
 	}
+	if p.accept("UNIQUE") {
+		if err := p.expect("INDEX"); err != nil {
+			return nil, err
+		}
+		return p.parseCreateIndex(true)
+	}
+	if p.accept("INDEX") {
+		return p.parseCreateIndex(false)
+	}
 	if err := p.expect("TABLE"); err != nil {
 		return nil, err
 	}
@@ -401,9 +410,49 @@ func (p *parser) parseCreate() (Stmt, error) {
 	return s, nil
 }
 
+// parseCreateIndex parses INDEX name ON table(col) — UNIQUE was consumed.
+func (p *parser) parseCreateIndex(unique bool) (Stmt, error) {
+	name, err := p.ident()
+	if err != nil {
+		return nil, err
+	}
+	if err := p.expect("ON"); err != nil {
+		return nil, err
+	}
+	tbl, err := p.ident()
+	if err != nil {
+		return nil, err
+	}
+	if err := p.expect("("); err != nil {
+		return nil, err
+	}
+	col, err := p.ident()
+	if err != nil {
+		return nil, err
+	}
+	if err := p.expect(")"); err != nil {
+		return nil, err
+	}
+	return &CreateIndexStmt{Name: name, Table: tbl, Col: col, Unique: unique}, nil
+}
+
 func (p *parser) parseDrop() (Stmt, error) {
 	if err := p.expect("DROP"); err != nil {
 		return nil, err
+	}
+	if p.accept("INDEX") {
+		name, err := p.ident()
+		if err != nil {
+			return nil, err
+		}
+		if err := p.expect("ON"); err != nil {
+			return nil, err
+		}
+		tbl, err := p.ident()
+		if err != nil {
+			return nil, err
+		}
+		return &DropIndexStmt{Name: name, Table: tbl}, nil
 	}
 	if err := p.expect("TABLE"); err != nil {
 		return nil, err
@@ -501,6 +550,14 @@ func (p *parser) parseExpr() (Expr, error) {
 }
 
 func (p *parser) parseCmp() (Expr, error) {
+	if t := p.cur(); t.kind == tokIdent && strings.EqualFold(t.val, "NOT") {
+		p.next()
+		e, err := p.parseCmp()
+		if err != nil {
+			return nil, err
+		}
+		return UnaryOp{Op: "NOT", E: e}, nil
+	}
 	l, err := p.parseArith()
 	if err != nil {
 		return nil, err

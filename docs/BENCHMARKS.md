@@ -66,6 +66,32 @@ writes. Segments are now retained under unique names (`wal.log.N.flushed`)
 and replayed on recovery, deleted only after the covering SSTable is durable
 (LevelDB's numbered-log recovery, minus the MANIFEST).
 
+## SQL layer: TPC-B-like (`go test ./internal/sql -bench TPCB`)
+
+The SQL benchmark (2.4.9) runs the TPC-B transaction mix at scale 10/100/1000
+(branches/tellers/accounts + append-only `history`): three point `UPDATE`s,
+one `INSERT`, one point `SELECT`, each autocommitted through the MVCC/WAL
+layer.
+
+```
+BenchmarkTPCB-5                 2000     126,315 ns/op   ~7,900 txn/s (~39,600 stmt/s)
+BenchmarkTPCBIndexedHistory-5   2000   2,472,493 ns/op   indexed insert + indexed read
+```
+
+**The 54× story** (why this number exists twice): the first TPC-B run
+measured **6.81 ms/op** because `UPDATE accounts WHERE aid = :aid` planned a
+full 1000-row scan for every statement. Wiring the `pk = lit` predicate
+through a point-lookup fast path (single `GetLatest` — `PointGet` for
+SELECT, `rowsForMutation` for UPDATE/DELETE) dropped the same workload to
+**126 µs/op**. This is the canonical OLTP lesson: access-path choice, not
+executor speed, dominates.
+
+The `IndexedHistory` variant pays real index maintenance: each iteration
+writes 2 keys (row + index entry) and plans an IndexScan; it also pays a
+full-table stats rescan per DML (invalidation-based stats — ADR-0006 lists
+incremental maintenance as future work), which is why it grows with table
+size. It is a stress test of the index write path, not an end-state number.
+
 ## Comparison with LevelDB (official README table, 2011-era disk)
 
 LevelDB README (4 ops threads, older spinning/early-SSD storage):

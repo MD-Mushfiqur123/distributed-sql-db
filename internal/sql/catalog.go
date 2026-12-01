@@ -9,24 +9,34 @@ import (
 	"github.com/vibe/distributed-sql-db/internal/mvcc"
 )
 
-// Table is a stored schema: ordered columns, one PRIMARY KEY.
+// IndexDef is one secondary index: name + one column + optional uniqueness.
+type IndexDef struct {
+	Name   string
+	Col    string
+	Unique bool
+}
+
+// Table is a stored schema: ordered columns, one PRIMARY KEY, optional
+// secondary indexes.
 type Table struct {
-	Name string
-	Cols []ColDef
+	Name    string
+	Cols    []ColDef
+	Indexes []IndexDef
 }
 
 // Engine is the SQL front end over the MVCC store. Tables live in the KV
 // layer: schema under "c:<table>", rows under "t:<table>:<pk>" with the row
 // serialized as a JSON array in schema column order.
 type Engine struct {
-	db  *mvcc.DB
-	mu  sync.RWMutex
-	tbl map[string]*Table
+	db    *mvcc.DB
+	mu    sync.RWMutex
+	tbl   map[string]*Table
+	stats statsCache
 }
 
 // Open creates a SQL engine over an MVCC store, loading persisted schemas.
 func Open(db *mvcc.DB) (*Engine, error) {
-	e := &Engine{db: db, tbl: map[string]*Table{}}
+	e := &Engine{db: db, tbl: map[string]*Table{}, stats: statsCache{table: map[string]*TableStats{}}}
 	prefix := "c:"
 	lo := []byte(prefix)
 	hi := incrementBytes(lo)
@@ -102,8 +112,12 @@ func (e *Engine) Exec(query string) (*Result, error) {
 	switch s := stmt.(type) {
 	case *CreateStmt:
 		return nil, e.execCreate(s)
+	case *CreateIndexStmt:
+		return nil, e.execCreateIndex(s)
 	case *DropStmt:
 		return nil, e.execDrop(s)
+	case *DropIndexStmt:
+		return nil, e.execDropIndex(s)
 	case *InsertStmt:
 		return nil, e.execInsert(s)
 	case *UpdateStmt:
@@ -185,8 +199,12 @@ func (e *Engine) execCreate(s *CreateStmt) error {
 func (e *Engine) execDrop(s *DropStmt) error {
 	e.mu.Lock()
 	defer e.mu.Unlock()
-	if _, exists := e.tbl[s.Table]; !exists {
+	t, exists := e.tbl[s.Table]
+	if !exists {
 		return fmt.Errorf("sql: table %q does not exist", s.Table)
+	}
+	if err := e.dropTableIndexes(t); err != nil {
+		return err
 	}
 	prefix := tablePrefix(s.Table)
 	var keys [][]byte
@@ -206,6 +224,7 @@ func (e *Engine) execDrop(s *DropStmt) error {
 		return err
 	}
 	delete(e.tbl, s.Table)
+	e.invalidateStats(s.Table)
 	return nil
 }
 
@@ -257,6 +276,13 @@ func (e *Engine) execInsert(s *InsertStmt) error {
 		if row[pkCol] == nil {
 			return fmt.Errorf("sql: PRIMARY KEY %q must not be NULL", t.Cols[pkCol].Name)
 		}
+		// PRIMARY KEY uniqueness: a silent overwrite would corrupt the
+		// table (the old row would vanish without an error).
+		if _, found, err := e.db.GetLatest(rowKey(t.Name, row[pkCol])); err != nil {
+			return err
+		} else if found {
+			return fmt.Errorf("sql: duplicate PRIMARY KEY %v in %q", row[pkCol], t.Name)
+		}
 		raw, err := encodeRow(row)
 		if err != nil {
 			return err
@@ -264,7 +290,11 @@ func (e *Engine) execInsert(s *InsertStmt) error {
 		if err := e.db.AutocommitPut(rowKey(t.Name, row[pkCol]), raw); err != nil {
 			return err
 		}
+		if err := e.maintainIndex(t, nil, row); err != nil {
+			return err
+		}
 	}
+	e.invalidateStats(t.Name)
 	return nil
 }
 
@@ -286,7 +316,7 @@ func (e *Engine) execUpdate(s *UpdateStmt) (int64, error) {
 		}
 	}
 	env := singleEnv(t, t.Name)
-	rows, err := e.scanTable(t, s.Where, env)
+	rows, err := e.rowsForMutation(t, s.Where, env)
 	if err != nil {
 		return 0, err
 	}
@@ -311,8 +341,18 @@ func (e *Engine) execUpdate(s *UpdateStmt) (int64, error) {
 		if newRow[pkCol] == nil {
 			return n, fmt.Errorf("sql: PRIMARY KEY %q must not be NULL", t.Cols[pkCol].Name)
 		}
+		if pkString(newRow[pkCol]) != pkString(tr.row[pkCol]) {
+			if _, found, err := e.db.GetLatest(rowKey(t.Name, newRow[pkCol])); err != nil {
+				return n, err
+			} else if found {
+				return n, fmt.Errorf("sql: duplicate PRIMARY KEY %v in %q", newRow[pkCol], t.Name)
+			}
+		}
 		raw, err := encodeRow(newRow)
 		if err != nil {
+			return n, err
+		}
+		if err := e.maintainIndex(t, tr.row, newRow); err != nil {
 			return n, err
 		}
 		if err := e.db.AutocommitPut(rowKey(t.Name, newRow[pkCol]), raw); err != nil {
@@ -325,6 +365,7 @@ func (e *Engine) execUpdate(s *UpdateStmt) (int64, error) {
 		}
 		n++
 	}
+	e.invalidateStats(t.Name)
 	return n, nil
 }
 
@@ -336,7 +377,7 @@ func (e *Engine) execDelete(s *DeleteStmt) (int64, error) {
 		return 0, err
 	}
 	env := singleEnv(t, t.Name)
-	rows, err := e.scanTable(t, s.Where, env)
+	rows, err := e.rowsForMutation(t, s.Where, env)
 	if err != nil {
 		return 0, err
 	}
@@ -349,16 +390,70 @@ func (e *Engine) execDelete(s *DeleteStmt) (int64, error) {
 	}
 	var n int64
 	for _, tr := range rows {
+		if err := e.deleteRowEntries(t, tr.row); err != nil {
+			return n, err
+		}
 		if err := e.db.AutocommitDelete(rowKey(t.Name, tr.row[pkCol])); err != nil {
 			return n, err
 		}
 		n++
 	}
+	e.invalidateStats(t.Name)
 	return n, nil
 }
 
-// scanTable performs a filtered table scan (the only access path for now;
-// secondary indexes are queued — see SQL.md).
+// rowsForMutation resolves the rows an UPDATE/DELETE touches. `pk = lit`
+// takes the point-lookup fast path (one GetLatest on the row key) instead
+// of a full table scan — the TPC-B hot path.
+func (e *Engine) rowsForMutation(t *Table, where Expr, env *env) ([]tableRow, error) {
+	if lit, ok := pkEqLit(t, where); ok {
+		raw, found, err := e.db.GetLatest(rowKey(t.Name, lit))
+		if err != nil {
+			return nil, err
+		}
+		if !found {
+			return nil, nil
+		}
+		row, err := decodeRow(raw, t)
+		if err != nil {
+			return nil, err
+		}
+		match, err := evalBool(where, env, row)
+		if err != nil {
+			return nil, err
+		}
+		if !match {
+			return nil, nil
+		}
+		return []tableRow{{key: rowKey(t.Name, lit), row: row}}, nil
+	}
+	return e.scanTable(t, where, env)
+}
+
+// pkEqLit reports whether where is exactly `<pkColumn> = <literal>` (or the
+// flipped form), returning the literal coerced to the PK type.
+func pkEqLit(t *Table, where Expr) (Value, bool) {
+	b, ok := where.(BinOp)
+	if !ok || b.Op != "=" {
+		return nil, false
+	}
+	col, lit, ok := colLitPair(&b)
+	if !ok {
+		return nil, false
+	}
+	ci := colIndex(t, col)
+	if ci < 0 || !t.Cols[ci].PK || lit == nil {
+		return nil, false
+	}
+	cv, err := coerce(lit, t.Cols[ci].Type)
+	if err != nil {
+		return nil, false
+	}
+	return cv, true
+}
+
+// scanTable performs a filtered table scan (the fallback access path;
+// secondary indexes cover SELECT — see SQL.md).
 func (e *Engine) scanTable(t *Table, where Expr, env *env) ([]tableRow, error) {
 	prefix := tablePrefix(t.Name)
 	var out []tableRow

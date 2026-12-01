@@ -10,6 +10,7 @@ A from-scratch distributed SQL database, built flagship-style in phases.
 | 2.2 | WAL + crash recovery: CRC records, group commit (4.0 records/fsync), kill-9 zero-loss proof | **done** (see docs/WAL.md) |
 | 2.3 | MVCC + transactions (version chains, snapshot/serializable isolation, GC, conflict detection) | **done** (see docs/MVCC.md) |
 | 2.4 | SQL layer: parser → planner → executor (SELECT/JOIN/GROUP BY/HAVING/ORDER BY/LIMIT, EXPLAIN) | **done** (see docs/SQL.md) |
+| 3 | **Secondary indexes** (CREATE/DROP/UNIQUE, order-preserving encoding) + **cost-based planner** (TableStats/NDV selectivity, PointGet / IndexScan / SeqScan choice) + TPC-B benchmark (6.8 ms → 126 µs/txn) | **done** (see docs/SQL.md, ADR-0006) |
 | 2.5 | Raft consensus: election, replication, snapshots, 3-node KV, partition/kill tests, linearizability checker | **done** (see docs/RAFT.md) |
 | 2.6 | Distributed: hash sharding over Raft groups, 2PC (presumed abort), fault injection, Jepsen-style nemesis test | **done** (see docs/DISTRIBUTED.md) |
 | 2.7 | ARCHITECTURE.md, 5 ADRs, 2 blog posts, benchmark + fault-test reports | **done** (talk/slides deferred) |
@@ -23,13 +24,14 @@ internal/sstable    immutable sorted on-disk table format
 internal/wal        write-ahead log: CRC'd records, torn-tail recovery
 internal/lsm        engine: Put/Get/Delete, flush, leveled compaction
 internal/mvcc       version chains, snapshot/serializable isolation, GC
-internal/sql        lexer, parser, planner, Volcano executor, EXPLAIN
+internal/sql        lexer, parser, planner, Volcano executor, EXPLAIN,
+                    secondary indexes, table stats + cost-based access paths
 internal/raft       Raft consensus, in-memory fault-injection network, linearizable KV
 internal/distributed  hash sharding, 2PC transactions, Jepsen-style nemesis tests
 cmd/dbench          benchmark CLI
 docs/adr/           architecture decision records
 STORAGE.md          storage engine design + benchmark report
-docs/SQL.md         SQL layer design + semantics
+docs/SQL.md         SQL layer design + semantics + indexes + TPC-B report
 docs/RAFT.md        Raft design + partition/kill/linearizability test report
 docs/DISTRIBUTED.md sharding + 2PC design, fault-injection & consistency report
 docs/WAL.md         WAL design + crash-recovery test report

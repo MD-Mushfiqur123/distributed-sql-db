@@ -25,6 +25,20 @@ type ColDef struct {
 // DropStmt removes a table and its rows.
 type DropStmt struct{ Table string }
 
+// CreateIndexStmt builds a (optionally UNIQUE) secondary index on one column.
+type CreateIndexStmt struct {
+	Name   string
+	Table  string
+	Col    string
+	Unique bool
+}
+
+// DropIndexStmt removes a named index and its stored entries.
+type DropIndexStmt struct {
+	Name  string
+	Table string
+}
+
 // InsertStmt bulk-inserts literal rows.
 type InsertStmt struct {
 	Table   string

@@ -470,3 +470,7 @@ func (db *DB) GetLatest(key []byte) (value []byte, found bool, err error) {
 	db.mu.Unlock()
 	return db.versionGet(key, snap)
 }
+
+// EscapeKey exposes the storage key escaping (0x00 -> 0x00 0xFF) for
+// callers that compute scan bounds over raw user keys (e.g. SQL indexes).
+func EscapeKey(key []byte) []byte { return escape(key) }

@@ -21,12 +21,99 @@ type operator interface {
 // ---------- scan ----------
 
 type tableScanOp struct {
-	e      *Engine
-	t      *Table
-	env    *env
-	filter Expr
-	rows   []tableRow
-	i      int
+	e       *Engine
+	t       *Table
+	env     *env
+	filter  Expr
+	estRows int64
+	rows    []tableRow
+	i       int
+}
+
+// pointLookupOp fetches a single row by PRIMARY KEY: one GetLatest on the
+// row key — no scan at all (the TPC-B hot path).
+type pointLookupOp struct {
+	e    *Engine
+	t    *Table
+	pk   Value
+	env  *env
+	rows []tableRow
+	i    int
+}
+
+func (o *pointLookupOp) Open() error {
+	raw, found, err := o.e.db.GetLatest(rowKey(o.t.Name, o.pk))
+	if err != nil {
+		return err
+	}
+	if !found {
+		o.rows = nil
+	} else {
+		row, err := decodeRow(raw, o.t)
+		if err != nil {
+			return err
+		}
+		o.rows = []tableRow{{key: rowKey(o.t.Name, o.pk), row: row}}
+	}
+	o.i = 0
+	return nil
+}
+func (o *pointLookupOp) Next() (Row, error) {
+	if o.i >= len(o.rows) {
+		return nil, nil
+	}
+	r := o.rows[o.i].row
+	o.i++
+	return r, nil
+}
+func (o *pointLookupOp) Close() error         { return nil }
+func (o *pointLookupOp) children() []operator { return nil }
+func (o *pointLookupOp) describe() string {
+	return fmt.Sprintf("PointGet(%s, %v)", o.t.Name, o.pk)
+}
+
+// indexScanOp reads a table through a secondary index: one range scan over
+// the index entries, then one point lookup per entry's PK (the classic
+// non-clustered secondary index read path).
+type indexScanOp struct {
+	e       *Engine
+	t       *Table
+	idx     *IndexDef
+	lo, hi  []byte
+	env     *env
+	filter  Expr
+	estRows int64
+	rows    []tableRow
+	i       int
+}
+
+func (o *indexScanOp) Open() error {
+	rows, err := o.e.scanIndex(o.t, o.idx, o.lo, o.hi, o.filter, o.env)
+	if err != nil {
+		return err
+	}
+	o.rows = rows
+	o.i = 0
+	return nil
+}
+func (o *indexScanOp) Next() (Row, error) {
+	if o.i >= len(o.rows) {
+		return nil, nil
+	}
+	r := o.rows[o.i].row
+	o.i++
+	return r, nil
+}
+func (o *indexScanOp) Close() error { return nil }
+func (o *indexScanOp) children() []operator {
+	return nil
+}
+func (o *indexScanOp) describe() string {
+	s := fmt.Sprintf("IndexScan(%s, %s) est=%d", o.t.Name, o.idx.Name, o.estRows)
+	if o.filter != nil {
+		s += fmt.Sprintf(" [Filter(%s)]", exprString(o.filter))
+	}
+	return s
 }
 
 func (o *tableScanOp) Open() error {
@@ -53,10 +140,11 @@ func (o *tableScanOp) children() []operator {
 	return nil
 }
 func (o *tableScanOp) describe() string {
+	s := fmt.Sprintf("SeqScan(%s) est=%d", o.t.Name, o.estRows)
 	if o.filter != nil {
-		return fmt.Sprintf("SeqScan(%s) [Filter(%s)]", o.t.Name, exprString(o.filter))
+		s += fmt.Sprintf(" [Filter(%s)]", exprString(o.filter))
 	}
-	return fmt.Sprintf("SeqScan(%s)", o.t.Name)
+	return s
 }
 
 // ---------- filter ----------
