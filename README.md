@@ -11,7 +11,7 @@ A from-scratch distributed SQL database, built flagship-style in phases.
 | 2.2 | WAL chapter + recovery test report | partial (see STORAGE.md §2.2) |
 | 2.3 | MVCC + transactions (version chains, snapshot/serializable isolation, GC, conflict detection) | **done** (see docs/MVCC.md) |
 | 2.4 | SQL layer: parser → planner → executor (SELECT/JOIN/GROUP BY/HAVING/ORDER BY/LIMIT, EXPLAIN) | **done** (see docs/SQL.md) |
-| 2.5 | Raft consensus | not started |
+| 2.5 | Raft consensus: election, replication, snapshots, 3-node KV, partition/kill tests, linearizability checker | **done** (see docs/RAFT.md) |
 | 2.6 | Distributed queries + failure testing | not started |
 | 2.7 | Architecture docs, blog, benchmarks | STORAGE.md + 2 ADRs done |
 
@@ -25,10 +25,12 @@ internal/wal        write-ahead log: CRC'd records, torn-tail recovery
 internal/lsm        engine: Put/Get/Delete, flush, leveled compaction
 internal/mvcc       version chains, snapshot/serializable isolation, GC
 internal/sql        lexer, parser, planner, Volcano executor, EXPLAIN
+internal/raft       Raft consensus, in-memory fault-injection network, linearizable KV
 cmd/dbench          benchmark CLI
 docs/adr/           architecture decision records
 STORAGE.md          storage engine design + benchmark report
 docs/SQL.md         SQL layer design + semantics
+docs/RAFT.md        Raft design + partition/kill/linearizability test report
 MVCC.md             MVCC + isolation docs
 ```
 
@@ -45,6 +47,12 @@ itself; parent verifies zero data loss):
 
 ```bash
 go test ./internal/lsm -run 'TestKill9' -v
+```
+
+Raft partition / kill / linearizability tests:
+
+```bash
+go test ./internal/raft -race -v
 ```
 
 ## References

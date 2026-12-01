@@ -1,0 +1,205 @@
+package raft
+
+import (
+	"encoding/json"
+	"fmt"
+	"sync"
+	"time"
+)
+
+// Command is the replicated state-machine command.
+type Command struct {
+	Op    string `json:"op"` // "put" | "del" | "get"
+	Key   string `json:"k"`
+	Value string `json:"v,omitempty"`
+}
+
+// Cluster ties the per-node KV services together for client routing.
+type Cluster struct {
+	mu  sync.Mutex
+	kvs map[NodeID]*KV
+}
+
+// NewCluster creates an empty client routing table.
+func NewCluster() *Cluster { return &Cluster{kvs: map[NodeID]*KV{}} }
+
+func (c *Cluster) register(kv *KV) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	c.kvs[kv.self.id] = kv
+}
+
+// leaderKV returns the KV service of the current leader (polls briefly).
+// Multiple nodes may self-declare during a partition (a stale minority leader
+// keeps its state until it sees a higher term); prefer the one with the
+// highest term — after a majority election it always wins the comparison.
+func (c *Cluster) leaderKV() *KV {
+	for attempt := 0; attempt < 120; attempt++ {
+		c.mu.Lock()
+		var found *KV
+		for _, kv := range c.kvs {
+			if kv.self.IsLeader() && (found == nil || kv.self.Term() > found.self.Term()) {
+				found = kv
+			}
+		}
+		c.mu.Unlock()
+		if found != nil {
+			return found
+		}
+		time.Sleep(25 * time.Millisecond)
+	}
+	return nil
+}
+
+// result is the applied outcome of one log entry.
+type result struct {
+	term uint64
+	val  string
+	ok   bool
+}
+
+// KV is a linearizable key/value service on top of one Raft node. Every
+// operation (including reads) is appended to the Raft log, so results are
+// serialized through committed log order — the simplest linearizable read
+// scheme (§8; ReadIndex/lease reads are the optimized alternatives).
+//
+// Waiters are registered against an apply-result map rather than a future
+// channel: the entry may commit and apply before the client starts waiting,
+// so results must be retrievable after the fact.
+type KV struct {
+	self    *Node
+	mu      sync.Mutex
+	m       map[string]string
+	results map[uint64]result
+	applyCh <-chan ApplyMsg
+	cluster *Cluster
+	stopped bool
+}
+
+// NewKV creates the service for one node (its own apply channel) and
+// registers it with the cluster router.
+func NewKV(self *Node, applyCh <-chan ApplyMsg, cluster *Cluster) *KV {
+	kv := &KV{
+		self:    self,
+		m:       map[string]string{},
+		results: map[uint64]result{},
+		applyCh: applyCh,
+		cluster: cluster,
+	}
+	cluster.register(kv)
+	go kv.applyLoop()
+	return kv
+}
+
+func (kv *KV) applyLoop() {
+	for msg := range kv.applyCh {
+		kv.mu.Lock()
+		if kv.stopped {
+			kv.mu.Unlock()
+			return
+		}
+		switch {
+		case msg.SnapshotValid:
+			var m map[string]string
+			if json.Unmarshal(msg.Snapshot, &m) == nil {
+				kv.m = m
+			}
+		case msg.CommandValid:
+			var cmd Command
+			if json.Unmarshal(msg.Command, &cmd) == nil {
+				switch cmd.Op {
+				case "put":
+					kv.m[cmd.Key] = cmd.Value
+				case "del":
+					delete(kv.m, cmd.Key)
+				}
+				_, ok := kv.m[cmd.Key]
+				kv.results[msg.Index] = result{term: msg.Term, val: kv.m[cmd.Key], ok: ok}
+				if len(kv.results) > 4096 {
+					for idx := range kv.results {
+						if idx < msg.Index-2048 {
+							delete(kv.results, idx)
+						}
+					}
+				}
+			}
+		}
+		kv.mu.Unlock()
+	}
+}
+
+// executeOn runs the command on this node's KV (must be the leader).
+func (kv *KV) executeOn(cmd Command) (string, bool, error) {
+	raw, err := json.Marshal(cmd)
+	if err != nil {
+		return "", false, err
+	}
+	idx, term, ok := kv.self.StartCommand(raw)
+	if !ok {
+		return "", false, fmt.Errorf("raft: not leader")
+	}
+	deadline := time.Now().Add(2 * time.Second)
+	for {
+		kv.mu.Lock()
+		r, have := kv.results[idx]
+		kv.mu.Unlock()
+		if have {
+			if r.term != term {
+				return "", false, fmt.Errorf("raft: lost leadership (index %d overwritten)", idx)
+			}
+			return r.val, r.ok, nil
+		}
+		if time.Now().After(deadline) {
+			return "", false, fmt.Errorf("raft: operation timed out (index %d)", idx)
+		}
+		time.Sleep(4 * time.Millisecond)
+	}
+}
+
+// execute routes the command to the current leader with retries.
+func (kv *KV) execute(cmd Command) (string, bool, error) {
+	for attempt := 0; attempt < 5; attempt++ {
+		leader := kv.cluster.leaderKV()
+		if leader == nil {
+			return "", false, fmt.Errorf("raft: no leader")
+		}
+		val, ok, err := leader.executeOn(cmd)
+		if err == nil {
+			return val, ok, nil
+		}
+		time.Sleep(60 * time.Millisecond)
+	}
+	return "", false, fmt.Errorf("raft: operation failed after retries")
+}
+
+// Put stores a key (blocks until committed and applied).
+func (kv *KV) Put(k, v string) error {
+	_, _, err := kv.execute(Command{Op: "put", Key: k, Value: v})
+	return err
+}
+
+// Delete removes a key (blocks until committed).
+func (kv *KV) Delete(k string) error {
+	_, _, err := kv.execute(Command{Op: "del", Key: k})
+	return err
+}
+
+// Get reads a key through the log (linearizable).
+func (kv *KV) Get(k string) (string, bool, error) {
+	return kv.execute(Command{Op: "get", Key: k})
+}
+
+// Close stops the apply loop (tests).
+func (kv *KV) Close() {
+	kv.mu.Lock()
+	kv.stopped = true
+	kv.mu.Unlock()
+}
+
+// Snapshot serializes the state machine and asks the node to compact the log.
+func (kv *KV) Snapshot(index uint64) {
+	kv.mu.Lock()
+	raw, _ := json.Marshal(kv.m)
+	kv.mu.Unlock()
+	kv.self.Snapshot(index, raw)
+}
