@@ -252,10 +252,88 @@ subquery per row — the dependent-join trap that makes naive nested-loop
 subquery execution O(n²) and that Neumann & Kemper's unnesting paper
 (BTW 2015) is about. Folding runs before the planner lock is taken (the
 subqueries themselves plan under `RLock`; nesting it would risk a
-deadlock against queued writers). Correlated subqueries (outer references
-inside the subquery) are not yet unnested — they fail with a clean
-unknown-column error, never a wrong answer; full dependent-join unnesting
-is queued (ADR-0009).
+deadlock against queued writers). Correlated subqueries ARE supported in the top-level `AND` positions of
+`WHERE` as `[NOT] EXISTS` and `[NOT] IN (SELECT …)` — they are rewritten
+into hash semi/anti joins at plan time (see the next section). Everything
+else correlated (scalar subqueries, correlations inside `OR` or
+expressions, nested subqueries) fails with a clean, explicit error, never
+a wrong answer.
+
+## Correlated subqueries: semi/anti-join unnesting
+
+`decorrelate.go` implements the top-level AND subset of Neumann & Kemper's
+unnesting (BTW 2015, §2's dependent-join unit): a correlated predicate in
+`WHERE` is lifted OUT of the expression tree and planned as a hash join,
+so the subquery's table is scanned once and probed — never re-run per
+outer row:
+
+```
+WHERE EXISTS (SELECT 1 FROM ord o WHERE o.cust = c.id AND o.amt > 30)
+→  SemiJoin(c.id = ord.cust) [Filter(o.amt > 30)]
+
+WHERE c.id NOT IN (SELECT o.cust FROM ord o WHERE o.amt > 30)
+→  AntiJoin(c.id = ord.cust) [Filter(o.amt > 30)] [NOT IN]
+```
+
+- **Build side**: the subquery's table, scanned once with its residual
+  (non-correlation) filters; the key is the tuple of correlation columns.
+- **Probe side**: the outer plan; each row probes the hash table with its
+  correlation tuple and is emitted at most once — SEMI semantics, so a
+  probe matching 10 build rows is not duplicated.
+- **Three-valued logic is preserved**: `NOT IN` is not `NOT EXISTS` — a
+  NULL in the subquery's value column makes `x NOT IN (…)` UNKNOWN for
+  every row (empty result), and a NULL probe never matches either way;
+  `NOT EXISTS` is two-valued and simply never matches NULLs. The operator
+  carries a `notIn` flag to keep the two apart
+  (`TestCorrelatedNotInNullSemantics` pins all three cases).
+- **Correlation shapes**: any number of `col = col` equalities (multi-key
+  correlation tuples work), unqualified outer references (inner scope
+  shadows outer, standard nested resolution), plus arbitrary literal
+  filters inside the subquery.
+- **Detection before folding**: `foldSubqueriesScope` checks whether a
+  subquery references an outer table alias (`isCorrelatedSub`, schemas
+  read under a short `RLock` since folding runs lock-free) and skips
+  folding correlated ones, leaving them for the planner's `decorrelate`
+  pass. Uncorrelated subqueries fold exactly as before.
+- **Rejected shapes** (explicit errors, never silent mis-execution):
+  scalar correlated subqueries, correlations inside `OR` or non-equi
+  expressions, subqueries with GROUP BY/HAVING/ORDER BY/LIMIT/JOINs, and
+  nested subqueries inside a correlated one.
+
+Semi/anti joins compose with everything downstream: residual WHERE
+conjuncts, further joins, GROUP BY, ORDER BY, and LIMIT all sit on top of
+the semi-join output unchanged (semi joins add no columns).
+
+## IN-list index seeks
+
+`col IN (v1, …, vk)` is planned as the union of k point ranges over the
+index keyspace (`inlist.go`) — the N-argument generalization of the
+equality seek (Oracle's INLIST ITERATOR, PostgreSQL's `= ANY`):
+
+```
+-> Project(v)
+   -> IndexUnion(t, i_t_g) [2 seeks] est=20 [Filter(g IN (3, 7))]
+
+-> Project(name)
+   -> PointUnion(emp, 3 keys) [Filter(id IN (10, 12, 99))]
+```
+
+- `IndexUnion` runs one half-open range scan per value; the ranges are
+  disjoint (each covers exactly one encoded value), so results concatenate
+  without dedup.
+- `PointUnion` is the PK version: k `GetLatest` calls, never a table scan
+  (the multi-key extension of the `PointGet` fast path).
+- The **full WHERE stays as the residual filter** — bounds may over-scan,
+  never under-scan (the same invariant as `extractIndexBounds`), and the
+  residual re-derives SQL's three-valued `IN` semantics for NULLs and
+  applies any other conjuncts. Values are coerced to the column type,
+  deduplicated, NULLs dropped (no NULL entries exist to seek), and the
+  cheapest index wins (exact per-point cardinality summed).
+- The usual ~25% selectivity guard applies (`est*4 ≤ rows`); `NOT IN` has
+  no representable range and never takes the seek path.
+- **Mutations share both paths**: `UPDATE … WHERE pk IN (…)` and indexed
+  IN-lists route through `rowsForMutation` (pinned via
+  `mutationIndexScans` in `TestInListMutationPaths`).
 
 ## Mutation access paths
 
@@ -263,10 +341,13 @@ is queued (ADR-0009).
 `SELECT` (catalog.go `rowsForMutation`):
 
 1. `pk = lit` → one `GetLatest` point lookup (the TPC-B hot path);
-2. a secondary index whose range touches ≤ ~25% of the table → the same
+2. `pk IN (…)` → one `GetLatest` per value (`PointUnion` semantics);
+3. an indexed IN-list (`col IN (…)` on an index's first column, ≤ ~25% of
+   the table) → one index range scan per value;
+4. a secondary index whose range touches ≤ ~25% of the table → the same
    `IndexScan` machinery SELECT uses (composite leftmost-prefix bounds
    included), residual filter applied per row;
-3. otherwise a filtered table scan.
+5. otherwise a filtered table scan.
 
 Mutations never pay a full scan just because they mutate — the
 `TestMutationUsesSecondaryIndex` pins both the routing (via the
@@ -397,10 +478,9 @@ stats Rows/NDV with incremental bump-in-place semantics.
 - NDV is approximate between refreshes (incremental bumps only maintain
   `Rows`); a plan made right after inserting a brand-new value
   underestimates its selectivity until the next refresh or `ANALYZE`.
-- Correlated subqueries are not unnested yet (they error cleanly);
-  dependent-join unnesting (Neumann & Kemper, full algorithm) is queued.
-- `IN` predicates do not yet feed the index access path (a `dept IN (1,2)`
-  filter plans as a table scan; per-value index seeks are queued).
+- Correlated scalar subqueries, correlations inside `OR`/expressions, and
+  nested correlated subqueries still error cleanly; the full dependent-join
+  unnesting algorithm (Neumann & Kemper, arbitrary query shapes) is queued.
 - The 25% IndexScan threshold is a fixed rule of thumb, not a calibrated
   cost model (no I/O cost constants yet).
 - Rows are JSON-encoded in the KV layer; a compact binary row format is a

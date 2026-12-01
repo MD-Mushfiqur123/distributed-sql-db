@@ -503,11 +503,50 @@ func (e *Engine) execDelete(s *DeleteStmt) (int64, error) {
 
 // rowsForMutation resolves the rows an UPDATE/DELETE touches, by cost, on
 // the same access paths as SELECT: `pk = lit` takes the point-lookup fast
-// path (one GetLatest on the row key — the TPC-B hot path); a secondary
+// path (one GetLatest on the row key — the TPC-B hot path); `pk IN (…)`
+// and an indexed IN-list take their union paths (inlist.go); a secondary
 // index wins when its range touches no more than ~25% of the table (the
 // planScan rule); everything else is a filtered table scan. Mutations
 // therefore never pay a full scan just because they mutate.
 func (e *Engine) rowsForMutation(t *Table, where Expr, env *env) ([]tableRow, error) {
+	if pks, ok := pkInLits(t, where); ok {
+		var out []tableRow
+		for _, pk := range pks {
+			raw, found, err := e.db.GetLatest(rowKey(t.Name, pk))
+			if err != nil {
+				return nil, err
+			}
+			if !found {
+				continue
+			}
+			row, err := decodeRow(raw, t)
+			if err != nil {
+				return nil, err
+			}
+			match, err := evalBool(where, env, row)
+			if err != nil {
+				return nil, err
+			}
+			if !match {
+				continue
+			}
+			out = append(out, tableRow{key: rowKey(t.Name, pk), row: row})
+		}
+		return out, nil
+	}
+	if idx, vals, est, ok := e.planInListIndex(t, where); ok && est*4 <= e.tableStats(t).Rows {
+		e.mutationIndexScans.Add(1)
+		var out []tableRow
+		for _, v := range vals {
+			enc := encodeIndexValue(v)
+			rows, err := e.scanIndex(t, idx, enc, incrementBytes(enc), where, env)
+			if err != nil {
+				return nil, err
+			}
+			out = append(out, rows...)
+		}
+		return out, nil
+	}
 	if lit, ok := pkEqLit(t, where); ok {
 		raw, found, err := e.db.GetLatest(rowKey(t.Name, lit))
 		if err != nil {

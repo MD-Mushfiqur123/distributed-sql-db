@@ -130,6 +130,40 @@ func (e *Engine) selectivity(t *Table, where Expr) float64 {
 		if x.Op == "NOT" {
 			return 1 - e.selectivity(t, x.E)
 		}
+	case InPred:
+		cr, ok := x.E.(ColRef)
+		if !ok {
+			return defaultSel
+		}
+		vals := x.Vals
+		if vals == nil {
+			vals = make([]Value, 0, len(x.Lits))
+			for _, le := range x.Lits {
+				c, err := evalConst(le)
+				if err != nil {
+					return defaultSel
+				}
+				vals = append(vals, c)
+			}
+		}
+		ndv := e.tableStats(t).NDV[cr.Col]
+		if ndv <= 0 {
+			ndv = 1
+		}
+		seen := map[string]bool{}
+		for _, v := range vals {
+			if v != nil {
+				seen[keyString(v)] = true
+			}
+		}
+		sel := float64(len(seen)) / float64(ndv)
+		if sel > 1 {
+			sel = 1
+		}
+		if x.Negated {
+			sel = 1 - sel
+		}
+		return sel
 	}
 	return defaultSel
 }
