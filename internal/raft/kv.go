@@ -8,10 +8,16 @@ import (
 )
 
 // Command is the replicated state-machine command.
+//
+// A batch (Ops non-empty) applies all its sub-commands atomically: it is one
+// log entry, so every replica applies the whole batch or none of it. This is
+// the hook 2PC uses to make a shard's commit (data writes + status marker)
+// a single durable act.
 type Command struct {
-	Op    string `json:"op"` // "put" | "del" | "get"
-	Key   string `json:"k"`
-	Value string `json:"v,omitempty"`
+	Op    string    `json:"op"` // "put" | "del" | "get" | "batch"
+	Key   string    `json:"k"`
+	Value string    `json:"v,omitempty"`
+	Ops   []Command `json:"ops,omitempty"`
 }
 
 // Cluster ties the per-node KV services together for client routing.
@@ -34,7 +40,7 @@ func (c *Cluster) register(kv *KV) {
 // keeps its state until it sees a higher term); prefer the one with the
 // highest term — after a majority election it always wins the comparison.
 func (c *Cluster) leaderKV() *KV {
-	for attempt := 0; attempt < 120; attempt++ {
+	for attempt := 0; attempt < 60; attempt++ {
 		c.mu.Lock()
 		var found *KV
 		for _, kv := range c.kvs {
@@ -107,11 +113,13 @@ func (kv *KV) applyLoop() {
 		case msg.CommandValid:
 			var cmd Command
 			if json.Unmarshal(msg.Command, &cmd) == nil {
-				switch cmd.Op {
-				case "put":
-					kv.m[cmd.Key] = cmd.Value
-				case "del":
-					delete(kv.m, cmd.Key)
+				for _, sub := range cmd.flatten() {
+					switch sub.Op {
+					case "put":
+						kv.m[sub.Key] = sub.Value
+					case "del":
+						delete(kv.m, sub.Key)
+					}
 				}
 				_, ok := kv.m[cmd.Key]
 				kv.results[msg.Index] = result{term: msg.Term, val: kv.m[cmd.Key], ok: ok}
@@ -126,6 +134,20 @@ func (kv *KV) applyLoop() {
 		}
 		kv.mu.Unlock()
 	}
+}
+
+// flatten returns the command's sub-commands (a batch's Ops, or itself).
+func (c Command) flatten() []Command {
+	if c.Op == "batch" && len(c.Ops) > 0 {
+		return c.Ops
+	}
+	return []Command{c}
+}
+
+// Batch applies sub-commands atomically (blocks until committed and applied).
+func (kv *KV) Batch(ops []Command) error {
+	_, _, err := kv.execute(Command{Op: "batch", Ops: ops})
+	return err
 }
 
 // executeOn runs the command on this node's KV (must be the leader).
@@ -158,7 +180,7 @@ func (kv *KV) executeOn(cmd Command) (string, bool, error) {
 
 // execute routes the command to the current leader with retries.
 func (kv *KV) execute(cmd Command) (string, bool, error) {
-	for attempt := 0; attempt < 5; attempt++ {
+	for attempt := 0; attempt < 3; attempt++ {
 		leader := kv.cluster.leaderKV()
 		if leader == nil {
 			return "", false, fmt.Errorf("raft: no leader")
