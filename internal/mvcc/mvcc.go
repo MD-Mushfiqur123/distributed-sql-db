@@ -410,3 +410,63 @@ func unescape(key []byte) []byte {
 	}
 	return out
 }
+
+// AutocommitPut writes a committed single-key put at a fresh timestamp.
+func (db *DB) AutocommitPut(key, value []byte) error {
+	db.mu.Lock()
+	db.ts++
+	commit := db.ts
+	db.mu.Unlock()
+	if err := db.kv.Put(versionedKey(key, commit), append([]byte{flagPut}, value...)); err != nil {
+		return err
+	}
+	db.mu.Lock()
+	db.lastCommit[string(key)] = commit
+	db.mu.Unlock()
+	return nil
+}
+
+// AutocommitDelete writes a committed single-key delete marker.
+func (db *DB) AutocommitDelete(key []byte) error {
+	db.mu.Lock()
+	db.ts++
+	commit := db.ts
+	db.mu.Unlock()
+	if err := db.kv.Put(versionedKey(key, commit), []byte{flagDelete}); err != nil {
+		return err
+	}
+	db.mu.Lock()
+	db.lastCommit[string(key)] = commit
+	db.mu.Unlock()
+	return nil
+}
+
+// ScanLatest yields the newest committed version of every key in [lo, hi),
+// skipping deletes and expired/hidden versions. Versioned keys sort by user
+// key ascending then newest-version-first, so the first occurrence of a user
+// key is its latest version.
+func (db *DB) ScanLatest(lo, hi []byte, yield func(key, value []byte) bool) error {
+	var prev []byte
+	return db.kv.Scan(lo, hi, func(k, v []byte) bool {
+		if len(k) < 11 {
+			return true
+		}
+		user := k[:len(k)-10]
+		if prev != nil && string(user) == string(prev) {
+			return true
+		}
+		prev = append(prev[:0], user...)
+		if v[0] == flagDelete {
+			return true
+		}
+		return yield(unescape(user), v[1:])
+	})
+}
+
+// GetLatest returns the newest committed value for key outside a txn.
+func (db *DB) GetLatest(key []byte) (value []byte, found bool, err error) {
+	db.mu.Lock()
+	snap := db.ts
+	db.mu.Unlock()
+	return db.versionGet(key, snap)
+}

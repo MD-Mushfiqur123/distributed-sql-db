@@ -1,0 +1,559 @@
+package sql
+
+import (
+	"fmt"
+	"sort"
+	"strings"
+)
+
+// Row is one tuple: a slice of scalar values.
+type Row = []Value
+
+// operator is a Volcano node (Graefe 1994): pull-based iterators.
+type operator interface {
+	Open() error
+	Next() (Row, error)
+	Close() error
+	children() []operator
+	describe() string
+}
+
+// ---------- scan ----------
+
+type tableScanOp struct {
+	e      *Engine
+	t      *Table
+	env    *env
+	filter Expr
+	rows   []tableRow
+	i      int
+}
+
+func (o *tableScanOp) Open() error {
+	rows, err := o.e.scanTable(o.t, o.filter, o.env)
+	if err != nil {
+		return err
+	}
+	o.rows = rows
+	o.i = 0
+	return nil
+}
+
+func (o *tableScanOp) Next() (Row, error) {
+	if o.i >= len(o.rows) {
+		return nil, nil
+	}
+	r := o.rows[o.i].row
+	o.i++
+	return r, nil
+}
+
+func (o *tableScanOp) Close() error { return nil }
+func (o *tableScanOp) children() []operator {
+	return nil
+}
+func (o *tableScanOp) describe() string {
+	if o.filter != nil {
+		return fmt.Sprintf("SeqScan(%s) [Filter(%s)]", o.t.Name, exprString(o.filter))
+	}
+	return fmt.Sprintf("SeqScan(%s)", o.t.Name)
+}
+
+// ---------- filter ----------
+
+type filterOp struct {
+	in   operator
+	env  *env
+	cond Expr
+}
+
+func (o *filterOp) Open() error          { return o.in.Open() }
+func (o *filterOp) Close() error         { return o.in.Close() }
+func (o *filterOp) children() []operator { return []operator{o.in} }
+func (o *filterOp) describe() string {
+	return "Filter(" + exprString(o.cond) + ")"
+}
+
+func (o *filterOp) Next() (Row, error) {
+	for {
+		row, err := o.in.Next()
+		if err != nil || row == nil {
+			return nil, err
+		}
+		ok, err := evalBool(o.cond, o.env, row)
+		if err != nil {
+			return nil, err
+		}
+		if ok {
+			return row, nil
+		}
+	}
+}
+
+// ---------- nested-loop join (general inner join) ----------
+
+type nestedLoopJoinOp struct {
+	e         *Engine
+	left      operator
+	rightT    *Table
+	rightE    *env
+	on        Expr
+	resEnv    *env
+	rightRows []Row
+	li        int
+	ri        int
+	cur       Row
+}
+
+func (o *nestedLoopJoinOp) Open() error {
+	if err := o.left.Open(); err != nil {
+		return err
+	}
+	rows, err := o.e.scanTable(o.rightT, nil, o.rightE)
+	if err != nil {
+		return err
+	}
+	o.rightRows = make([]Row, len(rows))
+	for i, tr := range rows {
+		o.rightRows[i] = tr.row
+	}
+	o.li, o.ri = -1, 0
+	return nil
+}
+
+func (o *nestedLoopJoinOp) Close() error { return o.left.Close() }
+func (o *nestedLoopJoinOp) children() []operator {
+	return []operator{o.left}
+}
+func (o *nestedLoopJoinOp) describe() string {
+	return fmt.Sprintf("NestedLoopJoin(%s, ON %s)", o.rightT.Name, exprString(o.on))
+}
+
+func (o *nestedLoopJoinOp) Next() (Row, error) {
+	for {
+		if o.cur == nil {
+			l, err := o.left.Next()
+			if err != nil || l == nil {
+				return nil, err
+			}
+			o.cur = l
+			o.ri = 0
+		}
+		if o.ri >= len(o.rightRows) {
+			o.cur = nil
+			continue
+		}
+		r := o.rightRows[o.ri]
+		o.ri++
+		combined := append(append(Row(nil), o.cur...), r...)
+		ok, err := evalBool(o.on, o.resEnv, combined)
+		if err != nil {
+			return nil, err
+		}
+		if ok {
+			return combined, nil
+		}
+	}
+}
+
+// ---------- hash join (equi-join fast path) ----------
+
+type hashJoinOp struct {
+	e        *Engine
+	left     operator
+	rightT   *Table
+	rightE   *env
+	leftKey  ColRef
+	rightKey ColRef
+	resEnv   *env
+
+	table   map[string][]Row
+	matches []Row
+	ri      int
+	cur     Row
+}
+
+func (o *hashJoinOp) Open() error {
+	if err := o.left.Open(); err != nil {
+		return err
+	}
+	o.table = map[string][]Row{}
+	rows, err := o.e.scanTable(o.rightT, nil, o.rightE)
+	if err != nil {
+		return err
+	}
+	rk, err := o.rightE.resolve(o.rightKey)
+	if err != nil {
+		return err
+	}
+	for _, tr := range rows {
+		k := keyString(tr.row[rk])
+		o.table[k] = append(o.table[k], tr.row)
+	}
+	o.matches, o.ri, o.cur = nil, 0, nil
+	return nil
+}
+
+func (o *hashJoinOp) Close() error { return o.left.Close() }
+func (o *hashJoinOp) children() []operator {
+	return []operator{o.left}
+}
+func (o *hashJoinOp) describe() string {
+	return fmt.Sprintf("HashJoin(%s.%s = %s.%s)", o.leftKey.Table, o.leftKey.Col, o.rightKey.Table, o.rightKey.Col)
+}
+
+func keyString(v Value) string {
+	return fmt.Sprintf("%#v", v)
+}
+
+func (o *hashJoinOp) Next() (Row, error) {
+	for {
+		if o.cur == nil {
+			l, err := o.left.Next()
+			if err != nil || l == nil {
+				return nil, err
+			}
+			lk, err := o.resEnv.resolve(o.leftKey)
+			if err != nil {
+				return nil, err
+			}
+			o.cur = l
+			o.matches = o.table[keyString(l[lk])]
+			o.ri = 0
+		}
+		if o.ri >= len(o.matches) {
+			o.cur = nil
+			continue
+		}
+		r := o.matches[o.ri]
+		o.ri++
+		return append(append(Row(nil), o.cur...), r...), nil
+	}
+}
+
+// ---------- group by / aggregates ----------
+
+type groupOp struct {
+	in     operator
+	inEnv  *env
+	groups []ColRef
+	aggs   []Expr
+	out    []Row
+	i      int
+}
+
+func (o *groupOp) Open() error {
+	if err := o.in.Open(); err != nil {
+		return err
+	}
+	gIdx := make([]int, len(o.groups))
+	for i, c := range o.groups {
+		idx, err := o.inEnv.resolve(c)
+		if err != nil {
+			return err
+		}
+		gIdx[i] = idx
+	}
+	type acc struct {
+		key   Row
+		count int64
+		vals  []*aggState
+	}
+	groups := map[string]*acc{}
+	var order []string
+	for {
+		row, err := o.in.Next()
+		if err != nil {
+			return err
+		}
+		if row == nil {
+			break
+		}
+		key := make(Row, len(gIdx))
+		var kb strings.Builder
+		for i, idx := range gIdx {
+			key[i] = row[idx]
+			kb.WriteString(keyString(row[idx]))
+			kb.WriteByte(0)
+		}
+		a, ok := groups[kb.String()]
+		if !ok {
+			a = &acc{key: key, vals: make([]*aggState, len(o.aggs))}
+			for i, ag := range o.aggs {
+				a.vals[i] = newAggState(ag.(Func))
+			}
+			groups[kb.String()] = a
+			order = append(order, kb.String())
+		}
+		for i, ag := range o.aggs {
+			f := ag.(Func)
+			var v Value
+			if !f.Star {
+				idx, err := o.inEnv.resolve(f.Arg.(ColRef))
+				if err != nil {
+					return err
+				}
+				v = row[idx]
+			}
+			a.vals[i].update(f, v)
+		}
+		a.count++
+	}
+	if len(o.groups) == 0 && len(order) == 0 {
+		// SQL: a global aggregate over an empty input still yields one row
+		// (COUNT(*) = 0, SUM = NULL, ...).
+		a := &acc{vals: make([]*aggState, len(o.aggs))}
+		for i, ag := range o.aggs {
+			a.vals[i] = newAggState(ag.(Func))
+		}
+		groups[""] = a
+		order = []string{""}
+	}
+	for _, k := range order {
+		a := groups[k]
+		out := make(Row, 0, len(a.key)+len(o.aggs))
+		out = append(out, a.key...)
+		for i, s := range a.vals {
+			f := o.aggs[i].(Func)
+			out = append(out, s.final(f))
+		}
+		o.out = append(o.out, out)
+	}
+	o.i = 0
+	return nil
+}
+
+func (o *groupOp) Next() (Row, error) {
+	if o.i >= len(o.out) {
+		return nil, nil
+	}
+	r := o.out[o.i]
+	o.i++
+	return r, nil
+}
+
+func (o *groupOp) Close() error { return o.in.Close() }
+func (o *groupOp) children() []operator {
+	return []operator{o.in}
+}
+func (o *groupOp) describe() string {
+	if len(o.groups) == 0 {
+		return "Aggregate(global)"
+	}
+	var names []string
+	for _, c := range o.groups {
+		names = append(names, exprString(c))
+	}
+	return "HashAggregate(GROUP BY " + strings.Join(names, ", ") + ")"
+}
+
+// aggState accumulates one aggregate.
+type aggState struct {
+	count int64
+	sum   int64
+	minV  Value
+	maxV  Value
+}
+
+func newAggState(f Func) *aggState { _ = f; return &aggState{} }
+
+func (s *aggState) update(f Func, v Value) {
+	if f.Star {
+		s.count++
+		return
+	}
+	if v == nil {
+		return
+	}
+	s.count++
+	if n, ok := v.(int64); ok {
+		s.sum += n
+	}
+	if s.minV == nil {
+		s.minV = v
+	} else if c, err := compare(v, s.minV); err == nil && c < 0 {
+		s.minV = v
+	}
+	if s.maxV == nil {
+		s.maxV = v
+	} else if c, err := compare(v, s.maxV); err == nil && c > 0 {
+		s.maxV = v
+	}
+}
+
+func (s *aggState) final(f Func) Value {
+	switch f.Name {
+	case "COUNT":
+		return s.count
+	case "SUM":
+		return s.sum
+	case "MIN":
+		return s.minV
+	case "MAX":
+		return s.maxV
+	case "AVG":
+		if s.count == 0 {
+			return nil
+		}
+		return s.sum / s.count
+	}
+	return nil
+}
+
+// ---------- sort ----------
+
+type sortOp struct {
+	in   operator
+	keys []Expr
+	env  *env
+	desc []bool
+	rows []Row
+	i    int
+}
+
+func (o *sortOp) Open() error {
+	if err := o.in.Open(); err != nil {
+		return err
+	}
+	type keyed struct {
+		keys []Value
+		row  Row
+	}
+	keyedRows := []keyed{}
+	for {
+		row, err := o.in.Next()
+		if err != nil {
+			return err
+		}
+		if row == nil {
+			break
+		}
+		k := keyed{row: row, keys: make([]Value, len(o.keys))}
+		for i, e := range o.keys {
+			v, err := eval(e, o.env, row)
+			if err != nil {
+				return err
+			}
+			k.keys[i] = v
+		}
+		keyedRows = append(keyedRows, k)
+	}
+	sort.SliceStable(keyedRows, func(a, b int) bool {
+		for i, ka := range keyedRows[a].keys {
+			kb := keyedRows[b].keys[i]
+			if ka == nil || kb == nil {
+				continue
+			}
+			c, err := compare(ka, kb)
+			if err != nil || c == 0 {
+				continue
+			}
+			if o.desc[i] {
+				return c > 0
+			}
+			return c < 0
+		}
+		return false
+	})
+	o.rows = o.rows[:0]
+	for _, k := range keyedRows {
+		o.rows = append(o.rows, k.row)
+	}
+	o.i = 0
+	return nil
+}
+
+func (o *sortOp) Next() (Row, error) {
+	if o.i >= len(o.rows) {
+		return nil, nil
+	}
+	r := o.rows[o.i]
+	o.i++
+	return r, nil
+}
+
+func (o *sortOp) Close() error { return o.in.Close() }
+func (o *sortOp) children() []operator {
+	return []operator{o.in}
+}
+func (o *sortOp) describe() string {
+	var names []string
+	for i, k := range o.keys {
+		s := exprString(k)
+		if o.desc[i] {
+			s += " DESC"
+		}
+		names = append(names, s)
+	}
+	return "Sort(" + strings.Join(names, ", ") + ")"
+}
+
+// ---------- limit ----------
+
+type limitOp struct {
+	in   operator
+	n    int64
+	seen int64
+}
+
+func (o *limitOp) Open() error          { return o.in.Open() }
+func (o *limitOp) Close() error         { return o.in.Close() }
+func (o *limitOp) children() []operator { return []operator{o.in} }
+func (o *limitOp) describe() string     { return fmt.Sprintf("Limit(%d)", o.n) }
+
+func (o *limitOp) Next() (Row, error) {
+	if o.seen >= o.n {
+		return nil, nil
+	}
+	row, err := o.in.Next()
+	if err != nil || row == nil {
+		return nil, err
+	}
+	o.seen++
+	return row, nil
+}
+
+// ---------- projection ----------
+
+type projectOp struct {
+	in    operator
+	env   *env
+	items []SelectItem
+}
+
+func (o *projectOp) Open() error  { return o.in.Open() }
+func (o *projectOp) Close() error { return o.in.Close() }
+func (o *projectOp) children() []operator {
+	return []operator{o.in}
+}
+func (o *projectOp) describe() string {
+	var names []string
+	for _, it := range o.items {
+		if it.Star {
+			names = append(names, "*")
+		} else {
+			names = append(names, exprString(it.E))
+		}
+	}
+	return "Project(" + strings.Join(names, ", ") + ")"
+}
+
+func (o *projectOp) Next() (Row, error) {
+	row, err := o.in.Next()
+	if err != nil || row == nil {
+		return nil, err
+	}
+	out := make(Row, 0, len(o.items))
+	for _, it := range o.items {
+		if it.Star {
+			out = append(out, row...)
+			continue
+		}
+		v, err := eval(it.E, o.env, row)
+		if err != nil {
+			return nil, err
+		}
+		out = append(out, v)
+	}
+	return out, nil
+}
