@@ -86,13 +86,15 @@ func TestExistsSubquery(t *testing.T) {
 	}
 }
 
-// Correlated subqueries are out of scope (the outer reference resolves
-// against the subquery's own env and fails) — the failure must be a clean
-// error, never a wrong answer.
+// Correlated scalar subqueries (expression position) stay out of scope —
+// the failure must be a clean error, never a wrong answer. Correlated
+// EXISTS / IN in top-level AND positions ARE supported now (decorrelate.go).
 func TestCorrelatedSubqueryRejected(t *testing.T) {
 	e := idxTestEngine(t)
 	mustFail(t, e, `SELECT name FROM emp WHERE salary > (SELECT AVG(salary) FROM emp e2 WHERE e2.dept = emp.dept)`,
-		"unknown column")
+		"top-level AND predicates")
+	mustFail(t, e, `SELECT name FROM emp WHERE active = true OR EXISTS (SELECT id FROM dept WHERE budget = emp.salary)`,
+		"top-level AND predicates")
 }
 
 // ---------- FULL OUTER JOIN ----------

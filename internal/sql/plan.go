@@ -14,6 +14,10 @@ import (
 // It returns the plan root, the output column names, and (for grouped plans)
 // the aggregate expressions in groupOp output order.
 func (e *Engine) planSelect(s *SelectStmt) (operator, []string, []Expr, error) {
+	specs, err := e.decorrelate(s)
+	if err != nil {
+		return nil, nil, nil, err
+	}
 	base, err := e.schema(s.From)
 	if err != nil {
 		return nil, nil, nil, err
@@ -34,6 +38,8 @@ func (e *Engine) planSelect(s *SelectStmt) (operator, []string, []Expr, error) {
 		// key — never a scan.
 		if pk, ok := pkEqLit(base, s.Where); ok {
 			left = &pointLookupOp{e: e, t: base, pk: pk, env: singleEnv(base, alias)}
+		} else if pks, ok := pkInLits(base, s.Where); ok {
+			left = &pointUnionOp{e: e, t: base, pks: pks, env: singleEnv(base, alias), filter: s.Where, estRows: int64(len(pks))}
 		} else {
 			left = e.planScan(s, base, env, alias)
 		}
@@ -77,6 +83,16 @@ func (e *Engine) planSelect(s *SelectStmt) (operator, []string, []Expr, error) {
 		plan = &filterOp{in: plan, env: env, cond: s.Where}
 	}
 
+	for i := range specs {
+		sp := &specs[i]
+		plan = &semiJoinOp{
+			e: e, left: plan,
+			subT: sp.subT, subE: sp.subE, filter: sp.subFilter,
+			outerKey: sp.outerKey, innerKey: sp.innerKey, resEnv: env,
+			anti: sp.anti, notIn: sp.notIn,
+		}
+	}
+
 	if len(s.GroupBy) > 0 || hasAggregate(s.Items) {
 		return e.planGrouped(s, plan, env, tables)
 	}
@@ -111,6 +127,13 @@ func (e *Engine) planSelect(s *SelectStmt) (operator, []string, []Expr, error) {
 // filtered SeqScan.
 func (e *Engine) planScan(s *SelectStmt, base *Table, env *env, alias string) operator {
 	rows := e.tableStats(base).Rows
+	if idx, vals, est, ok := e.planInListIndex(base, s.Where); ok && est*4 <= rows {
+		return &indexUnionOp{
+			e: e, t: base, idx: idx, vals: vals,
+			env: singleEnv(base, alias), filter: s.Where,
+			estRows: est,
+		}
+	}
 	if idx := findIndexFor(base, s.Where); idx != nil {
 		lo, hi, residual := extractIndexBounds(s.Where, idx)
 		idxEst := e.estimateIndexRows(base, idx, lo, hi)
