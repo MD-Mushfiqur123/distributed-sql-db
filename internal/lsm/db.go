@@ -389,6 +389,9 @@ func (db *DB) writeTable(num uint64, level int, raw []byte) (*tableMeta, error) 
 	}, nil
 }
 
+// Dir returns the backing directory.
+func (db *DB) Dir() string { return db.opts.Dir }
+
 // Get returns the newest value for key; found is false for absent keys and
 // tombstones. Reads never block on writes or compaction: the memtable is
 // sampled under a short read lock, then an immutable version snapshot is

@@ -9,7 +9,7 @@ A from-scratch distributed SQL database, built flagship-style in phases.
 | 2.1 | LSM storage engine (memtable, SSTable, bloom, background leveled compaction, lock-free reads, **range scans**, optional block compression, benchmark) | **done** |
 | 2.2 (core) | WAL format, checksums, kill-9 crash recovery, **group commit** (4.0 records/fsync) | **core done** (WAL.md + recovery report pending) |
 | 2.2 | WAL chapter + recovery test report | partial (see STORAGE.md §2.2) |
-| 2.3 | MVCC + transactions | not started |
+| 2.3 | MVCC + transactions (version chains, snapshot/serializable isolation, GC, conflict detection) | **done** (see docs/MVCC.md) |
 | 2.4 | SQL layer: parser → planner → executor | not started |
 | 2.5 | Raft consensus | not started |
 | 2.6 | Distributed queries + failure testing | not started |
