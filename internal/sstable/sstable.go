@@ -3,9 +3,13 @@
 //
 //	[data block 0] ... [data block N] [index block] [filter block] [footer]
 //
-// Each data block holds repeated entries: [u16 klen][key][u32 vlen][value][u64 seq].
+// Each data block holds [1B method][payload]: method 0 is raw, 1 is
+// flate-compressed (written only when it saves >= 12.5% of the bytes, the
+// same guard LevelDB applies to snappy). The uncompressed payload holds
+// repeated entries: [u16 klen][key][u32 vlen][value][u64 seq].
 // The index block holds one [u16 klen][first key][u64 offset][u32 size]
-// entry per data block. The filter block is a bloom envelope (package bloom).
+// entry per data block, where offset/size are the on-disk (possibly
+// compressed) bytes. The filter block is a bloom envelope (package bloom).
 // The fixed 56-byte footer is: magic(8) version(4) count(8) maxSeq(8)
 // indexOff(8) indexLen(4) filterOff(8) filterLen(4) crc32(4), where the CRC
 // covers every byte before the CRC field itself.
@@ -13,10 +17,12 @@ package sstable
 
 import (
 	"bytes"
+	"compress/flate"
 	"encoding/binary"
 	"errors"
 	"fmt"
 	"hash/crc32"
+	"io"
 	"math"
 	"os"
 	"sort"
@@ -24,16 +30,22 @@ import (
 	"github.com/vibe/distributed-sql-db/internal/bloom"
 )
 
-var magic = [8]byte{'D', 'S', 'Q', 'L', 'S', 'S', 'T', '1'}
+var magic = [8]byte{'D', 'S', 'Q', 'L', 'S', 'S', 'T', '2'}
 
 const (
-	version    = uint32(1)
+	version    = uint32(2)
 	footerSize = 56
 	maxKeyLen  = 65535
 	// BlockSize is the target uncompressed data block size.
 	BlockSize = 4 * 1024
 	// bloomBitsPerKey targets ~1% false positives at ~10 bits/key.
 	bloomBitsPerKey = 10.0
+)
+
+// Block compression methods.
+const (
+	blockRaw   = byte(0)
+	blockFlate = byte(1)
 )
 
 var crcTable = crc32.MakeTable(crc32.Castagnoli)
@@ -53,12 +65,15 @@ type Entry struct {
 
 // Writer builds an SSTable from entries added in sorted key order.
 type Writer struct {
-	buf        bytes.Buffer
+	// Compression enables per-block flate compression (stored raw when it
+	// saves less than 12.5%, so incompressible data pays CPU only).
+	Compression bool
+
+	data       bytes.Buffer
+	curBlock   bytes.Buffer
 	index      []indexEntry
 	count      uint64
-	blockStart int
 	blockFirst []byte
-	inBlock    bool
 	keys       [][]byte
 	// MaxSeq is serialized into the footer so recovery can floor the global
 	// sequence counter above every stored version.
@@ -76,36 +91,58 @@ func (w *Writer) Add(e Entry) error {
 	w.keys = append(w.keys, append([]byte(nil), e.Key...))
 	w.count++
 
-	if !w.inBlock {
+	if w.curBlock.Len() == 0 {
 		w.blockFirst = append([]byte(nil), e.Key...)
-		w.blockStart = w.buf.Len()
-		w.inBlock = true
 	}
 
 	var hdr [14]byte
 	binary.LittleEndian.PutUint16(hdr[0:2], uint16(len(e.Key)))
 	binary.LittleEndian.PutUint32(hdr[2:6], uint32(len(e.Value)))
 	binary.LittleEndian.PutUint64(hdr[6:14], e.Seq)
-	w.buf.Write(hdr[:])
-	w.buf.Write(e.Key)
-	w.buf.Write(e.Value)
+	w.curBlock.Write(hdr[:])
+	w.curBlock.Write(e.Key)
+	w.curBlock.Write(e.Value)
 
-	if w.buf.Len()-w.blockStart >= BlockSize {
+	if w.curBlock.Len() >= BlockSize {
 		w.closeBlock()
 	}
 	return nil
 }
 
 func (w *Writer) closeBlock() {
-	if !w.inBlock {
+	if w.curBlock.Len() == 0 {
 		return
 	}
+	method, payload := compressBlock(w.curBlock.Bytes(), w.Compression)
+	off := w.data.Len()
+	w.data.WriteByte(method)
+	w.data.Write(payload)
 	w.index = append(w.index, indexEntry{
 		firstKey: append([]byte(nil), w.blockFirst...),
-		offset:   uint64(w.blockStart),
-		size:     uint32(w.buf.Len() - w.blockStart),
+		offset:   uint64(off),
+		size:     uint32(w.data.Len() - off),
 	})
-	w.inBlock = false
+	w.curBlock.Reset()
+}
+
+// compressBlock returns the storage method and payload for one block,
+// mirroring LevelDB's rule: compressed output must save at least 12.5% of
+// the input or the block is stored raw.
+func compressBlock(raw []byte, enabled bool) (byte, []byte) {
+	if !enabled {
+		return blockRaw, raw
+	}
+	var z bytes.Buffer
+	zw, err := flate.NewWriter(&z, flate.BestSpeed)
+	if err != nil {
+		return blockRaw, raw
+	}
+	zw.Write(raw)
+	zw.Close()
+	if z.Len()*8 < len(raw)*7 {
+		return blockFlate, z.Bytes()
+	}
+	return blockRaw, raw
 }
 
 // Build serializes the table and resets the writer.
@@ -116,7 +153,7 @@ func (w *Writer) Build() ([]byte, error) {
 	w.closeBlock()
 
 	var out bytes.Buffer
-	out.Write(w.buf.Bytes())
+	out.Write(w.data.Bytes())
 
 	indexOff := out.Len()
 	for _, ie := range w.index {
@@ -226,28 +263,11 @@ func (r *Reader) scanRange() error {
 	if len(r.index) == 0 {
 		return errors.New("sstable: empty index")
 	}
-	first, err := r.readKeyAt(int(r.index[0].offset))
-	if err != nil {
-		return err
-	}
-	last := r.index[len(r.index)-1]
-	end := int(last.offset) + int(last.size)
-	p := int(last.offset)
-	var mk []byte
-	for p < end {
-		klen := int(binary.LittleEndian.Uint16(r.raw[p : p+2]))
-		vlen := int(binary.LittleEndian.Uint32(r.raw[p+2 : p+6]))
-		mk = r.raw[p+14 : p+14+klen]
-		p += 14 + klen + vlen
-	}
-	r.minKey = append([]byte(nil), first...)
-	r.maxKey = append([]byte(nil), mk...)
+	first := r.Block(0)
+	last := r.Block(len(r.index) - 1)
+	r.minKey = append([]byte(nil), first[0].Key...)
+	r.maxKey = append([]byte(nil), last[len(last)-1].Key...)
 	return nil
-}
-
-func (r *Reader) readKeyAt(off int) ([]byte, error) {
-	klen := int(binary.LittleEndian.Uint16(r.raw[off : off+2]))
-	return r.raw[off+14 : off+14+klen], nil
 }
 
 // OpenFile reads and parses an SSTable from disk.
@@ -279,7 +299,9 @@ func (r *Reader) MayContain(key []byte) bool {
 	return r.filter == nil || r.filter.MayContain(key)
 }
 
-// Get returns the newest entry for key, or nil when absent.
+// Get returns the newest entry for key, or nil when absent. The block is
+// located by index binary search, then the entries inside the block are
+// binary-searched (entries are sorted by key; duplicates differ by seq).
 func (r *Reader) Get(key []byte) (*Entry, error) {
 	if !r.MayContain(key) {
 		return nil, nil
@@ -290,13 +312,48 @@ func (r *Reader) Get(key []byte) (*Entry, error) {
 	if i < 0 {
 		return nil, nil
 	}
+	entries := r.Block(i)
+	j := sort.Search(len(entries), func(j int) bool {
+		return bytes.Compare(entries[j].Key, key) >= 0
+	})
 	var best *Entry
-	for _, e := range r.Block(i) {
-		if bytes.Equal(e.Key, key) && (best == nil || e.Seq > best.Seq) {
-			best = e
+	for ; j < len(entries) && bytes.Equal(entries[j].Key, key); j++ {
+		if best == nil || entries[j].Seq > best.Seq {
+			best = entries[j]
 		}
 	}
 	return best, nil
+}
+
+// IterateRange yields entries with lo <= key < hi in key order; nil lo means
+// from the start, nil hi means to the end.
+func (r *Reader) IterateRange(lo, hi []byte, yield func(Entry) bool) error {
+	i := 0
+	if lo != nil {
+		i = sort.Search(len(r.index), func(i int) bool {
+			return bytes.Compare(r.index[i].firstKey, lo) >= 0
+		}) - 1
+		if i < 0 {
+			i = 0
+		}
+	}
+	for ; i < len(r.index); i++ {
+		if hi != nil && bytes.Compare(r.index[i].firstKey, hi) >= 0 {
+			return nil
+		}
+		for _, e := range r.Block(i) {
+			if lo != nil && bytes.Compare(e.Key, lo) < 0 {
+				continue
+			}
+			if hi != nil && bytes.Compare(e.Key, hi) >= 0 {
+				return nil
+			}
+			if !yield(*e) {
+				return nil
+			}
+		}
+	}
+	return nil
 }
 
 // Iterate yields all entries in key order (ties by ascending seq).
@@ -316,17 +373,33 @@ func (r *Reader) Block(i int) []*Entry {
 	ie := r.index[i]
 	p := int(ie.offset)
 	end := p + int(ie.size)
+	if p >= end {
+		return nil
+	}
+	method := r.raw[p]
+	p++
+	raw := r.raw[p:end]
+	if method == blockFlate {
+		zr := flate.NewReader(bytes.NewReader(raw))
+		dec, err := io.ReadAll(zr)
+		zr.Close()
+		if err != nil {
+			return nil
+		}
+		raw = dec
+	}
 	var out []*Entry
-	for p < end {
-		klen := int(binary.LittleEndian.Uint16(r.raw[p : p+2]))
-		vlen := int(binary.LittleEndian.Uint32(r.raw[p+2 : p+6]))
-		seq := binary.LittleEndian.Uint64(r.raw[p+6 : p+14])
-		e := &Entry{Key: r.raw[p+14 : p+14+klen], Seq: seq}
+	pos := 0
+	for pos+14 <= len(raw) {
+		klen := int(binary.LittleEndian.Uint16(raw[pos : pos+2]))
+		vlen := int(binary.LittleEndian.Uint32(raw[pos+2 : pos+6]))
+		seq := binary.LittleEndian.Uint64(raw[pos+6 : pos+14])
+		e := &Entry{Key: raw[pos+14 : pos+14+klen], Seq: seq}
 		if vlen > 0 {
-			e.Value = r.raw[p+14+klen : p+14+klen+vlen]
+			e.Value = raw[pos+14+klen : pos+14+klen+vlen]
 		}
 		out = append(out, e)
-		p += 14 + klen + vlen
+		pos += 14 + klen + vlen
 	}
 	return out
 }

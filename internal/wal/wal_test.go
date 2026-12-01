@@ -2,8 +2,11 @@ package wal
 
 import (
 	"bytes"
+	"fmt"
 	"os"
 	"path/filepath"
+	"slices"
+	"strings"
 	"testing"
 )
 
@@ -126,8 +129,12 @@ func TestZeroLengthNotRecord(t *testing.T) {
 func TestRotateResetsLog(t *testing.T) {
 	l, dir := openTemp(t)
 	l.Append(TypePut, []byte("k1"), []byte("v1"), false)
-	if err := l.Rotate(); err != nil {
+	flushed, err := l.Rotate()
+	if err != nil {
 		t.Fatal(err)
+	}
+	if flushed == "" || !strings.HasSuffix(flushed, ".flushed") {
+		t.Fatalf("Rotate must return a .flushed path, got %q", flushed)
 	}
 	recs := replayAll(t, dir)
 	if len(recs) != 0 {
@@ -138,6 +145,56 @@ func TestRotateResetsLog(t *testing.T) {
 	recs = replayAll(t, dir)
 	if len(recs) != 1 || !bytes.Equal(recs[0].Key, []byte("k2")) {
 		t.Fatalf("post-rotate append lost: %+v", recs)
+	}
+}
+
+func TestRotateRetainsFlushedSegment(t *testing.T) {
+	l, dir := openTemp(t)
+	l.Append(TypePut, []byte("a"), []byte("1"), true)
+	l.Append(TypePut, []byte("b"), []byte("2"), true)
+	flushed, err := l.Rotate()
+	if err != nil {
+		t.Fatal(err)
+	}
+	l.Append(TypePut, []byte("c"), []byte("3"), false)
+	l.Close()
+
+	if _, err := os.Stat(flushed); err != nil {
+		t.Fatalf("flushed segment must be retained: %v", err)
+	}
+
+	var got []string
+	_, err = ReplayFlushed(dir, func(r Record) error {
+		got = append(got, string(r.Key))
+		return nil
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(got) != 2 || got[0] != "a" || got[1] != "b" {
+		t.Fatalf("flushed replay wrong: %v", got)
+	}
+}
+
+func TestReplayFlushedMultipleSegmentsInOrder(t *testing.T) {
+	l, dir := openTemp(t)
+	for i := 0; i < 3; i++ {
+		l.Append(TypePut, []byte(fmt.Sprintf("k%d", i)), []byte("v"), true)
+		l.Rotate()
+	}
+	l.Close()
+
+	var order []string
+	_, err := ReplayFlushed(dir, func(r Record) error {
+		order = append(order, string(r.Key))
+		return nil
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	want := []string{"k0", "k1", "k2"}
+	if !slices.Equal(order, want) {
+		t.Fatalf("segment replay order wrong: got %v want %v", order, want)
 	}
 }
 

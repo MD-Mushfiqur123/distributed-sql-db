@@ -16,10 +16,14 @@ import (
 	"bufio"
 	"encoding/binary"
 	"errors"
+	"fmt"
 	"hash/crc32"
 	"io"
 	"os"
 	"path/filepath"
+	"sort"
+	"strconv"
+	"strings"
 )
 
 // Type marks the record kind.
@@ -156,7 +160,11 @@ func (l *Log) Sync() error {
 // Replay decodes every valid record in order, stopping at the first torn or
 // corrupted tail.
 func (l *Log) Replay(yield func(Record) error) (int, error) {
-	raw, err := os.ReadFile(l.f.Name())
+	return replayFile(l.f.Name(), yield)
+}
+
+func replayFile(path string, yield func(Record) error) (int, error) {
+	raw, err := os.ReadFile(path)
 	if err != nil {
 		return 0, err
 	}
@@ -185,6 +193,34 @@ func (l *Log) Replay(yield func(Record) error) (int, error) {
 	return n, nil
 }
 
+// ReplayFlushed decodes the retained flushed segments of dir (created by
+// Rotate and kept until the engine has durably persisted their records as
+// SSTables), oldest segment first. Segments whose data is already in an
+// SSTable replay harmlessly: re-applying the same records to the memtable
+// is idempotent for the final state.
+func ReplayFlushed(dir string, yield func(Record) error) (int, error) {
+	matches, err := filepath.Glob(filepath.Join(dir, "wal.log.*.flushed"))
+	if err != nil {
+		return 0, err
+	}
+	sort.Slice(matches, func(i, j int) bool {
+		si := strings.TrimSuffix(filepath.Base(matches[i]), ".flushed")
+		sj := strings.TrimSuffix(filepath.Base(matches[j]), ".flushed")
+		ni, _ := strconv.ParseInt(strings.TrimPrefix(si, "wal.log."), 10, 64)
+		nj, _ := strconv.ParseInt(strings.TrimPrefix(sj, "wal.log."), 10, 64)
+		return ni < nj
+	})
+	total := 0
+	for _, p := range matches {
+		n, err := replayFile(p, yield)
+		total += n
+		if err != nil {
+			return total, err
+		}
+	}
+	return total, nil
+}
+
 func decode(payload []byte) (Record, error) {
 	if len(payload) < 2 {
 		return Record{}, errors.New("wal: short payload")
@@ -202,33 +238,48 @@ func decode(payload []byte) (Record, error) {
 	return Record{Type: t, Key: append([]byte(nil), key...), Value: val}, nil
 }
 
-// Rotate atomically replaces the log with a fresh empty file (used after a
-// memtable flush so the WAL never outlives its data's persistence).
-func (l *Log) Rotate() error {
+// Rotate switches to a fresh empty log file and renames the old one to a
+// unique "<wal.log>.<N>.flushed" path, which is returned. The caller must
+// keep that segment until every record it covers is durably persisted
+// elsewhere (an SSTable) and only then delete it: deleting earlier opens a
+// crash window where synced writes are lost. Recovery replays all retained
+// flushed segments via ReplayFlushed.
+func (l *Log) Rotate() (string, error) {
 	if err := l.bw.Flush(); err != nil {
-		return err
+		return "", err
 	}
 	if err := l.f.Sync(); err != nil {
-		return err
+		return "", err
 	}
 	old := l.f.Name()
+	flushed := flushedName(old)
 	if err := l.f.Close(); err != nil {
-		return err
+		return "", err
 	}
-	if err := os.Rename(old, old+".flushed"); err != nil {
-		return err
+	if err := os.Rename(old, flushed); err != nil {
+		return "", err
 	}
 	f, err := os.OpenFile(old, os.O_CREATE|os.O_RDWR|os.O_APPEND, 0o644)
 	if err != nil {
-		return err
+		return flushed, err
 	}
 	if err := f.Sync(); err != nil {
-		return err
+		return flushed, err
 	}
 	l.f = f
 	l.bw.Reset(f)
 	l.offset = 0
-	return os.Remove(old + ".flushed")
+	return flushed, nil
+}
+
+// flushedName returns a unique retained-segment path next to the active log.
+func flushedName(cur string) string {
+	for i := 1; ; i++ {
+		p := fmt.Sprintf("%s.%d.flushed", cur, i)
+		if _, err := os.Stat(p); os.IsNotExist(err) {
+			return p
+		}
+	}
 }
 
 // Close syncs and closes the log.

@@ -213,3 +213,34 @@ func (s *SkipList) Ascend(yield func(Entry) bool) {
 		}
 	}
 }
+
+// AscendGreaterOrEqual yields entries with key >= pivot in key order until
+// yield returns false. A nil pivot starts from the smallest key.
+func (s *SkipList) AscendGreaterOrEqual(pivot []byte, yield func(Entry) bool) {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	var cur *node
+	if pivot != nil {
+		for lvl := s.level - 1; lvl >= 0; lvl-- {
+			next := s.head[lvl]
+			if cur != nil {
+				next = cur.next[lvl]
+			}
+			for next != nil && bytes.Compare(next.e.key, pivot) < 0 {
+				cur = next
+				next = next.next[lvl]
+			}
+		}
+	}
+	var start *node
+	if cur == nil {
+		start = s.head[0]
+	} else {
+		start = cur.next[0]
+	}
+	for cur := start; cur != nil; cur = cur.next[0] {
+		if !yield(Entry{Key: cur.e.key, Value: cur.e.value, Seq: cur.e.seq}) {
+			return
+		}
+	}
+}

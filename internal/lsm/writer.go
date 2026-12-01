@@ -148,9 +148,24 @@ drain:
 
 	if needFlush && len(flushReqs) == 0 {
 		db.mu.Lock()
-		db.flushLocked()
+		if err := db.flushLocked(); err != nil {
+			db.recordErr(err)
+		}
 		db.mu.Unlock()
 	}
+}
+
+// recordErr captures the first background error (compaction or inline
+// flush) so failures are observable via CompactionError instead of lost.
+func (db *DB) recordErr(err error) {
+	if err == nil {
+		return
+	}
+	db.statsMu.Lock()
+	if db.compactionEr == nil {
+		db.compactionEr = err
+	}
+	db.statsMu.Unlock()
 }
 
 // Put stores key → value; with Options.Sync the write is durable when Put

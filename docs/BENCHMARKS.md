@@ -13,30 +13,58 @@ backed overlayfs (fsync ≈ 1.1 ms — no real device latency). 16 B keys,
 100 B values, 1 MiB memtable, leveled compaction (L0 trigger 4, 10×/level).
 
 ```
-BenchmarkDBWrite-5                  7469 ns/op   14.46 MB/s   (single writer, no sync)
-BenchmarkDBWriteSync-5           1120044 ns/op                (single writer, fsync/write)
-BenchmarkDBReadHit-5                1605 ns/op                (point hit)
-BenchmarkDBReadMiss-5               441.8 ns/op               (bloom-filtered miss)
-BenchmarkDBConcurrentWrite-5        4172 ns/op   25.89 MB/s   (parallel writers, no sync)
-BenchmarkDBConcurrentWriteSync-5  485953 ns/op                (parallel, group commit)
-BenchmarkDBOverwriteChurn-5         9648 ns/op                (update-heavy, compaction active)
+BenchmarkDBWrite-5                 13101 ns/op    8.24 MB/s   (single writer, no sync, compression on)
+BenchmarkDBWriteSync-5           1135181 ns/op                (single writer, fsync/write)
+BenchmarkDBReadHit-5                2774 ns/op                (point hit, compression on)
+BenchmarkDBReadMiss-5               1389 ns/op                (bloom-filtered miss, compression on)
+BenchmarkDBConcurrentWrite-5        7000 ns/op   15.43 MB/s   (parallel writers, compression on)
+BenchmarkDBConcurrentWriteSync-5  473970 ns/op                (parallel, group commit)
+BenchmarkDBOverwriteChurn-5        16078 ns/op                (update-heavy, compaction active)
+BenchmarkDBScan-5                  59451 ns/op                (100-key range scan, memtable + levels)
 ```
+
+With `Options.Compression = false` (the default — see the compression note
+below), the same suite measures:
+
+```
+BenchmarkDBWrite-5                  7362 ns/op   14.67 MB/s
+BenchmarkDBReadHit-5                1648 ns/op
+BenchmarkDBReadMiss-5               441.8 ns/op
+BenchmarkDBOverwriteChurn-5         9952 ns/op
+```
+
+**Compression decision**: the SSTable v2 format supports per-block flate
+(written only when it saves >= 12.5%, LevelDB's snappy guard rule), and it
+round-trips with 2–4× space savings on compressible payloads. But flate
+BestSpeed costs ~40–75% of throughput on random 100 B values (measured: the
+whole suite above regressed until compression was disabled), because every
+block pays compression CPU during flush/compaction even when stored raw.
+LevelDB gets away with it because snappy is ~10× cheaper than flate. So the
+engine ships compression-capable but off by default — the honest RocksDB
+parity move is a faster codec (snappy) behind the same format, queued.
 
 `dbench` end-to-end (50k keys, 100 B values):
 
 | Scenario | Before (Phase 2.1 v1) | After (this revision) | Δ |
 |---|---|---|---|
-| write, 1 worker, no sync | 22,069 ops/s | 129,839 ops/s | **5.9×** |
+| write, 1 worker, no sync | 22,069 ops/s | 164,099 ops/s | **7.4×** |
 | write, 8 workers, no sync | n/a (serialized) | ~380,000 ops/s (25.9 MB/s bench) | — |
-| write, 8 workers, fsync each | 854 ops/s (1 fsync/record) | 3,432 ops/s (4.0 records/fsync) | **4.0×** |
-| churn, 5×50k overwrites | 20,827 ops/s | 150,929 ops/s | **7.2×** |
-| read hit p50 | 1.61 µs | 1.66 µs | = |
-| read miss p50 (bloom) | 350 ns | 332 ns | = |
-| compaction (84 MiB rewritten) | 703 ms inline (writes stalled) | 543 ms background (writes never stall) | parallel + 23% faster |
+| write, 8 workers, fsync each | 854 ops/s (1 fsync/record) | 3,391 ops/s (4.0 records/fsync) | **4.0×** |
+| churn, 5×50k overwrites | 20,827 ops/s | 136,853 ops/s | **6.6×** |
+| read hit p50 | 1.61 µs | 1.54 µs | = |
+| read miss p50 (bloom) | 350 ns | 323 ns | = |
+| compaction (84 MiB rewritten) | 703 ms inline (writes stalled) | 732 ms background (writes never stall) | parallel |
+| range scan, 100 keys | not available | 59 µs (594 ns/key across memtable + all levels) | new |
 
 Kill-9 durability unchanged and re-proven after all changes:
 `TestKill9SyncedZeroLoss` — 300 fsync'd records, SIGKILL, zero loss;
 `TestGroupCommitBatching` — asserts fsyncs < writes under concurrency.
+New in this revision: `TestRecoveryFromFlushedSegment` closes a crash window
+found in audit — the flushed WAL segment was deleted before the L0 SSTable
+became durable, so a kill -9 between rotation and rename could lose synced
+writes. Segments are now retained under unique names (`wal.log.N.flushed`)
+and replayed on recovery, deleted only after the covering SSTable is durable
+(LevelDB's numbered-log recovery, minus the MANIFEST).
 
 ## Comparison with LevelDB (official README table, 2011-era disk)
 
@@ -44,12 +72,13 @@ LevelDB README (4 ops threads, older spinning/early-SSD storage):
 
 | Workload | LevelDB | Ours | Note |
 |---|---|---|---|
-| fillseq | 62.7 MB/s (1.77 µs/op) | 12.4–25.9 MB/s | within ~2.5–5×, on container fs with per-op write+checksums and no compression/block cache |
+| fillseq | 62.7 MB/s (1.77 µs/op) | 12.4–25.9 MB/s | within ~2.5–5×, on container fs with per-op write+checksums and no block cache |
 | fillrandom | 45.0 MB/s (2.46 µs/op) | 14.5–25.9 MB/s | same caveat; single-writer path has channel hop by design |
 | fillsync | 0.4 MB/s (268 µs/op) | 292 µs/op effective (group commit, 8 workers) | comparable despite 1.1 ms container fsyncs |
 | overwrite | 46.5 MB/s (2.38 µs/op) | 9.6 µs/op single-threaded | gap = flush inline + no compression; roadmap below |
-| readrandom | 16.7 µs/op (60K/s) | **1.6 µs/op (600K+/s)** | ours: bloom + tiny tree fully in page cache |
+| readrandom | 16.7 µs/op (60K/s) | **1.6 µs/op (600K+/s)** | ours: bloom + binary-searched blocks + tiny tree in page cache |
 | readrandom (cached) | 5.2–9.8 µs/op | **1.6 µs/op** | same |
+| range scan | iterator model | 594 ns/key, merge over memtable + levels | new |
 
 Honest accounting: LevelDB's read numbers include disk-seek costs ours
 avoids (tiny dataset, page cache), so the read win overstates parity. The
@@ -77,7 +106,11 @@ the portfolio value concentrates.
 | Compaction placement | Background thread + backpressure | inline → **background goroutine + L0 backpressure via condvar** |
 | Durability batching | Write batch queue (DBImpl::Write) | per-write fsync → **single-writer pipeline: drain batch → 1 write pass → 1 fsync → ack group (4.0 records/fsync at 8 workers)** |
 | WAL write path | Buffered WritableFile | per-record write(2) → **4 KiB bufio, flushed on sync/rotate/close** |
-| Crash semantics | WAL replay, torn tail cut | unchanged: kill-9 zero-loss proven per revision |
+| WAL segment retention | Numbered log files, replayed on recovery, deleted when covered | immediate delete on rotate → **retained `wal.log.N.flushed`, replayed on recovery, deleted only after the covering SSTable is durable** |
+| Block compression | snappy, per-block, 12.5% threshold | **flate, same threshold rule, off by default (CPU cost measured, snappy-class codec queued)** |
+| Range scans | Iterators with seeks | **DB.Scan(lo, hi) merge iterator over memtable + all levels** |
+| In-block lookup | restart points + binary search | **binary search over block entries** |
+| Crash semantics | WAL replay, torn tail cut | kill-9 zero-loss proven per revision, including the flush crash window |
 
 ## Reproduce
 

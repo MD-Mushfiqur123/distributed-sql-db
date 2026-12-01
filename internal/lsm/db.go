@@ -33,6 +33,10 @@ type Options struct {
 	LevelMultiplier     int
 	MaxLevels           int
 	MaxOutputBytes      int64
+	// Compression enables per-block flate compression of SSTable data
+	// blocks. Off by default: on incompressible (random) values the CPU
+	// cost outweighs the space savings; enable for compressible payloads.
+	Compression bool
 }
 
 // DefaultOptions returns conservative defaults for a single-node demo engine.
@@ -152,7 +156,7 @@ func Open(opts Options) (*DB, error) {
 	db.version.Store(ver)
 	db.mem.SetSeq(maxSeq)
 
-	if _, err := log.Replay(func(r wal.Record) error {
+	replay := func(r wal.Record) error {
 		switch r.Type {
 		case wal.TypePut:
 			db.mem.Insert(r.Key, r.Value)
@@ -162,7 +166,12 @@ func Open(opts Options) (*DB, error) {
 			return fmt.Errorf("lsm: unknown WAL record type %d", r.Type)
 		}
 		return nil
-	}); err != nil {
+	}
+	if _, err := wal.ReplayFlushed(opts.Dir, replay); err != nil {
+		log.Close()
+		return nil, err
+	}
+	if _, err := log.Replay(replay); err != nil {
 		log.Close()
 		return nil, err
 	}
@@ -247,27 +256,27 @@ func (db *DB) throttle() {
 }
 
 func (db *DB) flushLocked() error {
-	if err := db.log.Rotate(); err != nil {
-		return err
-	}
 	if db.mem.Len() == 0 {
 		return nil
 	}
+	if _, err := db.log.Rotate(); err != nil {
+		return err
+	}
 	num := db.allocNum()
-	w := &sstable.Writer{}
+	w := &sstable.Writer{Compression: db.opts.Compression}
 	var maxSeq uint64
-	var err error
+	var buildErr error
 	db.mem.Ascend(func(e skiplist.Entry) bool {
 		if e.Seq > maxSeq {
 			maxSeq = e.Seq
 		}
-		if err = w.Add(sstable.Entry{Key: e.Key, Value: e.Value, Seq: e.Seq}); err != nil {
+		if buildErr = w.Add(sstable.Entry{Key: e.Key, Value: e.Value, Seq: e.Seq}); buildErr != nil {
 			return false
 		}
 		return true
 	})
-	if err != nil {
-		return err
+	if buildErr != nil {
+		return buildErr
 	}
 	w.MaxSeq = maxSeq
 	raw, err := w.Build()
@@ -286,8 +295,24 @@ func (db *DB) flushLocked() error {
 	newMem := skiplist.New()
 	newMem.SetSeq(db.mem.Seq())
 	db.mem = newMem
+	// The flushed WAL segments are only now safe to delete: every record
+	// they covered is durably in the SSTable published above (the flushed
+	// memtable just became this SSTable). Deleting earlier leaves a crash
+	// window where synced writes are lost.
+	db.removeFlushedSegments()
 	db.signalCompactor()
 	return nil
+}
+
+// removeFlushedSegments deletes every retained WAL segment in dir. Safe only
+// once the memtable covering them has been durably written to an SSTable:
+// the flushed memtable just became that SSTable, so the segments carry no
+// unrecoverable data.
+func (db *DB) removeFlushedSegments() {
+	matches, _ := filepath.Glob(filepath.Join(db.opts.Dir, "wal.log.*.flushed"))
+	for _, p := range matches {
+		os.Remove(p)
+	}
 }
 
 func (db *DB) allocNum() uint64 {

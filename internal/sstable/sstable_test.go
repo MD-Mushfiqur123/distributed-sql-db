@@ -177,3 +177,66 @@ func BenchmarkSSTableGet(b *testing.B) {
 		r.Get([]byte(fmt.Sprintf("key%09d", rnd.Intn(n))))
 	}
 }
+
+func TestCompressionRoundTrip(t *testing.T) {
+	w := &Writer{Compression: true}
+	value := bytes.Repeat([]byte("compressible-payload-"), 400)
+	for i := 0; i < 500; i++ {
+		if err := w.Add(Entry{Key: []byte(fmt.Sprintf("key%05d", i)), Value: value, Seq: uint64(i)}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	raw, err := w.Build()
+	if err != nil {
+		t.Fatal(err)
+	}
+	r, err := Open(raw)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if r.Count() != 500 {
+		t.Fatalf("count = %d", r.Count())
+	}
+	for i := 0; i < 500; i++ {
+		e, err := r.Get([]byte(fmt.Sprintf("key%05d", i)))
+		if err != nil || e == nil {
+			t.Fatalf("get key%05d: e=%v err=%v", i, e, err)
+		}
+		if !bytes.Equal(e.Value, value) {
+			t.Fatalf("value mismatch for key%05d", i)
+		}
+	}
+	var seen int
+	err = r.IterateRange([]byte("key00100"), []byte("key00110"), func(e Entry) bool {
+		seen++
+		return true
+	})
+	if err != nil || seen != 10 {
+		t.Fatalf("IterateRange saw %d entries err=%v", seen, err)
+	}
+}
+
+func TestCompressionSkipsIncompressible(t *testing.T) {
+	w := &Writer{Compression: true}
+	value := make([]byte, 200)
+	rand.Read(value)
+	for i := 0; i < 200; i++ {
+		if err := w.Add(Entry{Key: []byte(fmt.Sprintf("k%04d", i)), Value: value, Seq: uint64(i)}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	raw, err := w.Build()
+	if err != nil {
+		t.Fatal(err)
+	}
+	r, err := Open(raw)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for i := 0; i < 200; i++ {
+		e, err := r.Get([]byte(fmt.Sprintf("k%04d", i)))
+		if err != nil || e == nil || !bytes.Equal(e.Value, value) {
+			t.Fatalf("round trip failed at %d: err=%v", i, err)
+		}
+	}
+}

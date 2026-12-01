@@ -134,3 +134,31 @@ func BenchmarkDBOverwriteChurn(b *testing.B) {
 		b.Fatal("expected compactions during churn")
 	}
 }
+
+func BenchmarkDBScan(b *testing.B) {
+	db := benchDB(b, func(o *Options) { o.MemTableBytes = 64 << 10 })
+	key := make([]byte, 8)
+	val := make([]byte, 100)
+	for i := 0; i < 10000; i++ {
+		binary.BigEndian.PutUint64(key, uint64(i))
+		if err := db.Put(key, val); err != nil {
+			b.Fatal(err)
+		}
+	}
+	b.ResetTimer()
+	for i := 0; i < b.N; i++ {
+		binary.BigEndian.PutUint64(key, uint64(i%1000))
+		hi := make([]byte, 8)
+		binary.BigEndian.PutUint64(hi, uint64(i%1000+100))
+		n := 0
+		if err := db.Scan(key, hi, func(_, _ []byte) bool {
+			n++
+			return true
+		}); err != nil {
+			b.Fatal(err)
+		}
+		if n != 100 {
+			b.Fatalf("scan returned %d, want 100", n)
+		}
+	}
+}

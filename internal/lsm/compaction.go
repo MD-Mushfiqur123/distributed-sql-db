@@ -250,6 +250,7 @@ func (db *DB) compactOnce() (bool, error) {
 		if w == nil {
 			return nil
 		}
+		w.Compression = true
 		w.MaxSeq = outMaxSeq
 		raw, err := w.Build()
 		if err != nil {

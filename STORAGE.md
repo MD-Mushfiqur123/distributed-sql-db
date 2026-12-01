@@ -35,6 +35,7 @@ promotion probability 1/4) rather than a B-tree:
 ```
 [data block 0] ... [data block N] [index block] [filter block] [footer]
 
+data block       : 1B method | payload   (0 = raw, 1 = flate)
 data block entry : u16 klen | key | u32 vlen | value | u64 seq
 index entry      : u16 klen | first key | u64 offset | u32 size
 filter block     : bloom envelope (k, bit-array)
@@ -42,7 +43,14 @@ footer (56 B)    : magic(8) version(4) count(8) maxSeq(8)
                    indexOff(8) indexLen(4) filterOff(8) filterLen(4) crc32(4)
 ```
 
-- Blocks are cut at a ~4 KiB size threshold.
+- Blocks are cut at a ~4 KiB (uncompressed) size threshold.
+- **Block compression**: with `Options.Compression`, each block is
+  flate-compressed and stored only when it saves ≥ 12.5% of the bytes — the
+  same guard LevelDB applies to snappy. Off by default: on random 100 B
+  values the compression CPU outweighs the savings (measured, see
+  BENCHMARKS.md); a snappy-class codec behind the same format is queued.
+- Point lookups binary-search the index to one block, then binary-search
+  the block's sorted entries (collecting the newest seq among duplicates).
 - The index stores the **first key** of every block, enabling binary search
   directly to one block per lookup.
 - `crc32` (Castagnoli) covers the entire file body including index, filter,
@@ -92,7 +100,7 @@ The set of live tables is an immutable `version` snapshot
 (`levels [][]*tableMeta`) published through an `atomic.Pointer`, exactly like
 LevelDB's `Version`. Compaction and flush build a new version by applying an
 edit (files added / deleted) to the current snapshot under a CAS loop; they
-never mutate a snapshot readers may be using.
+never mutate a snapshot readers may be used.
 
 ```
 Get(key)
@@ -101,9 +109,17 @@ Get(key)
      for each level L0..L6 in v:
        key-range check (min/max of table)  → skip table
        bloom filter MayContain             → skip table
-       index binary search → block scan    → candidate entry
+       index binary search → in-block binary search → candidate
   3. answer = candidate with the highest sequence number
 ```
+
+**Range scans** (`db.Scan(lo, hi, yield)`) merge the memtable (from the
+first key ≥ lo, via a skiplist seek) with every level's overlapping tables
+through the same k-way merge heap used by compaction, ordered (key asc,
+seq desc): the first occurrence of each key is the newest version;
+tombstones hide the key; older duplicates are shadow-skipped. nil `lo`/
+`hi` mean unbounded. Measured 594 ns/key over a 100-key window spanning
+memtable + all levels.
 
 The highest-seq-wins rule across levels (instead of first-level-wins) makes
 reads robust to crash windows during compaction without a MANIFEST; under
@@ -132,9 +148,10 @@ writerLoop (1 goroutine)
   ack every request              — group commit
   process flush requests; inline-flush when memtable ≥ MemTableBytes
 
-flush:  rotate WAL → write L0 SSTable (tmp → fsync → rename) →
+flush:  rotate WAL (old segment retained as wal.log.N.flushed) →
+        write L0 SSTable (tmp → fsync → rename) →
         publish version edit → swap memtable (seq carried over) →
-        signal background compactor
+        delete retained WAL segments → signal background compactor
 compaction: background goroutine, see §2.1.4
 ```
 
@@ -157,8 +174,14 @@ memtable and in the WAL's userspace buffer.
   are pushed to the kernel on flush/fsync/rotate. Unsynced records beyond
   what reached the kernel at crash time are lost by design — synced records
   are never lost.
-- Recovery: load SSTables from filenames → floor sequence counter from table
-  footers → replay WAL into a fresh memtable.
+- **Flush crash window closed**: rotation no longer deletes the old WAL
+  segment. It is retained as `wal.log.N.flushed` (unique N per rotation) and
+  replayed on recovery, then deleted only after the covering L0 SSTable is
+  durably renamed. A `kill -9` between rotation and SSTable rename now
+  recovers every synced record (`TestRecoveryFromFlushedSegment`).
+- Recovery: replay all retained `wal.log.N.flushed` segments (oldest first),
+  then the active `wal.log` → load SSTables from filenames → floor sequence
+  counter from table footers → replay WAL into a fresh memtable.
 - Proof by test: `TestKill9SyncedZeroLoss` spawns a child process that writes
   300 fsync'd records and SIGKILLs itself; the parent reopens and verifies
   **zero data loss**. `TestKill9UnsyncedPrefix` verifies the unsynced variant
@@ -229,12 +252,16 @@ Observations:
    orphan tables (reads stay correct via max-seq-wins; space is reclaimed on
    the next matching compaction). A MANIFEST with atomic level edits will
    replace this in Phase 2.2/2.3.
-2. Range scans (`Scan`) are not exposed yet; the merge iterator exists and
-   will back them.
+2. Scan iterators seek to the range start but then walk entries linearly
+   (no per-level seek pinning / skiplist of LevelDB); fine at current
+   levels' sizes, revisit with the block cache.
 3. The WAL's 4 KiB userspace buffer means unsynced records that only reached
    the buffer are lost on `kill -9` — synced records are never lost. A
    `pwrite`-based (unbuffered) WAL would shrink that window to the kernel
    page cache only.
+4. Block compression exists in the format (flate, LevelDB's 12.5% guard
+   rule) but is off by default — flate CPU outweighs savings on random
+   values; a snappy-class codec is queued.
 
 ## References
 
