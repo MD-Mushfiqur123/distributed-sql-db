@@ -75,8 +75,36 @@ func (p *parser) parseStmt() (Stmt, error) {
 		return p.parseCreate()
 	case "DROP":
 		return p.parseDrop()
+	case "ANALYZE":
+		return p.parseAnalyze()
 	}
 	return nil, fmt.Errorf("sql: unsupported statement %q", t.val)
+}
+
+// parseAnalyze parses `ANALYZE [TABLE] <name>` — a full stats refresh.
+func (p *parser) parseAnalyze() (Stmt, error) {
+	if err := p.expect("ANALYZE"); err != nil {
+		return nil, err
+	}
+	p.accept("TABLE")
+	name, err := p.ident()
+	if err != nil {
+		return nil, err
+	}
+	return &AnalyzeStmt{Table: name}, nil
+}
+
+// parseSubquery parses `( SELECT … )` after the open paren is already
+// consumed.
+func (p *parser) parseSubquery() (*SelectStmt, error) {
+	if t := p.cur(); t.kind != tokIdent || !strings.EqualFold(t.val, "SELECT") {
+		return nil, fmt.Errorf("sql: expected SELECT in subquery at %d, got %q", t.pos, t.val)
+	}
+	sel, err := p.parseSelect()
+	if err != nil {
+		return nil, err
+	}
+	return sel.(*SelectStmt), nil
 }
 
 func (p *parser) parseSelect() (Stmt, error) {
@@ -130,6 +158,9 @@ func (p *parser) parseSelect() (Stmt, error) {
 			p.accept("OUTER")
 		} else if p.accept("RIGHT") {
 			kind = "right"
+			p.accept("OUTER")
+		} else if p.accept("FULL") {
+			kind = "full"
 			p.accept("OUTER")
 		} else {
 			p.accept("INNER")
@@ -230,7 +261,7 @@ func (p *parser) parseSelect() (Stmt, error) {
 
 func isKeyword(w string) bool {
 	switch strings.ToUpper(w) {
-	case "JOIN", "ON", "WHERE", "GROUP", "ORDER", "LIMIT", "AS", "BY", "AND", "OR", "HAVING", "DESC", "ASC", "INDEX", "UNIQUE", "LEFT", "RIGHT", "OUTER", "INNER":
+	case "JOIN", "ON", "WHERE", "GROUP", "ORDER", "LIMIT", "AS", "BY", "AND", "OR", "HAVING", "DESC", "ASC", "INDEX", "UNIQUE", "LEFT", "RIGHT", "OUTER", "INNER", "FULL", "IN", "EXISTS":
 		return true
 	}
 	return false
@@ -512,6 +543,16 @@ func (p *parser) parseOperand() (Expr, error) {
 		return Lit{V: t.val}, nil
 	case t.kind == tokIdent:
 		switch strings.ToUpper(t.val) {
+		case "EXISTS":
+			p.i++
+			if err := p.expect("("); err != nil {
+				return nil, err
+			}
+			sel, err := p.parseSubquery()
+			if err != nil {
+				return nil, err
+			}
+			return ExistsPred{Sel: sel}, p.expect(")")
 		case "NULL":
 			p.i++
 			return Lit{V: nil}, nil
@@ -544,6 +585,13 @@ func (p *parser) parseOperand() (Expr, error) {
 		return p.parseColRef()
 	case t.kind == tokSym && t.val == "(":
 		p.i++
+		if t := p.cur(); t.kind == tokIdent && strings.EqualFold(t.val, "SELECT") {
+			sel, err := p.parseSubquery()
+			if err != nil {
+				return nil, err
+			}
+			return SubqueryExpr{Sel: sel}, p.expect(")")
+		}
 		e, err := p.parseExpr()
 		if err != nil {
 			return nil, err
@@ -603,6 +651,37 @@ func (p *parser) parseCmp() (Expr, error) {
 			return UnaryOp{Op: "ISNOTNULL", E: l}, nil
 		}
 		return UnaryOp{Op: "ISNULL", E: l}, nil
+	}
+	neg := p.accept("NOT")
+	if neg || p.accept("IN") {
+		if neg {
+			if err := p.expect("IN"); err != nil {
+				return nil, err
+			}
+		}
+		if err := p.expect("("); err != nil {
+			return nil, err
+		}
+		in := InPred{E: l, Negated: neg}
+		if t := p.cur(); t.kind == tokIdent && strings.EqualFold(t.val, "SELECT") {
+			sel, err := p.parseSubquery()
+			if err != nil {
+				return nil, err
+			}
+			in.Sub = sel
+		} else {
+			for {
+				e, err := p.parseExpr()
+				if err != nil {
+					return nil, err
+				}
+				in.Lits = append(in.Lits, e)
+				if !p.accept(",") {
+					break
+				}
+			}
+		}
+		return in, p.expect(")")
 	}
 	t := p.cur()
 	if t.kind == tokSym {

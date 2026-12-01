@@ -12,6 +12,7 @@ A from-scratch distributed SQL database, built flagship-style in phases.
 | 2.4 | SQL layer: parser → planner → executor (SELECT/JOIN/GROUP BY/HAVING/ORDER BY/LIMIT, EXPLAIN) | **done** (see docs/SQL.md) |
 | 3 | **Secondary indexes** (CREATE/DROP/UNIQUE, order-preserving encoding) + **cost-based planner** (TableStats/NDV selectivity, PointGet / IndexScan / SeqScan choice) + TPC-B benchmark (6.8 ms → 126 µs/txn) | **done** (see docs/SQL.md, ADR-0006) |
 | 3.1 | **Composite indexes** (leftmost-prefix planning, tuple encoding), **LEFT/RIGHT JOIN**, `INSERT … SELECT`, **incremental stats maintenance** (TPC-B indexed: 2.47 ms → 48 µs/op, 52×) | **done** (see docs/SQL.md, ADR-0008) |
+| 3.2 | **Subqueries** (scalar / `[NOT] IN` / `[NOT] EXISTS`, plan-time folding per Neumann–Kemper), **FULL OUTER JOIN**, **indexed UPDATE/DELETE**, `ANALYZE` | **done** (see docs/SQL.md, ADR-0009) |
 | 2.5 | Raft consensus: election, replication, snapshots, 3-node KV, partition/kill tests, linearizability checker + **Pre-Vote (\u00a79.6), CheckQuorum, ReadIndex + leader-lease reads (\u00a76.4)** | **done** (see docs/RAFT.md, ADR-0007) |
 | 2.6 | Distributed: hash sharding over Raft groups, 2PC (presumed abort), fault injection, Jepsen-style nemesis test | **done** (see docs/DISTRIBUTED.md) |
 | 2.7 | ARCHITECTURE.md, 5 ADRs, 2 blog posts, benchmark + fault-test reports | **done** (talk/slides deferred) |
@@ -33,7 +34,7 @@ internal/raft       Raft consensus (pre-vote, check-quorum,
                     fault-injection network, linearizable KV
 internal/distributed  hash sharding, 2PC transactions, Jepsen-style nemesis tests
 cmd/dbench          benchmark CLI
-docs/adr/           architecture decision records (0001\u20130008)
+docs/adr/           architecture decision records (0001\u20130009)
 STORAGE.md          storage engine design + benchmark report
 docs/SQL.md         SQL layer design + semantics + indexes + TPC-B report
 docs/RAFT.md        Raft design + partition/kill/linearizability test report

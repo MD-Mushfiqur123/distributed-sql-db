@@ -224,6 +224,8 @@ func regroup(e Expr) Expr {
 		return BinOp{Op: x.Op, L: regroup(x.L), R: regroup(x.R)}
 	case UnaryOp:
 		return UnaryOp{Op: x.Op, E: regroup(x.E)}
+	case InPred:
+		return InPred{E: regroup(x.E), Vals: x.Vals}
 	}
 	return e
 }
@@ -333,6 +335,9 @@ func selectColumns(s *SelectStmt, tables []*Table) ([]string, error) {
 
 // execSelect plans and materializes a SELECT result.
 func (e *Engine) execSelect(s *SelectStmt) (*Result, error) {
+	if err := e.prepareSelect(s); err != nil {
+		return nil, err
+	}
 	e.mu.RLock()
 	plan, cols, _, err := e.planSelect(s)
 	e.mu.RUnlock()

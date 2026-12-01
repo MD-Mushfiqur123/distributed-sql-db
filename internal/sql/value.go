@@ -133,6 +133,27 @@ func eval(e Expr, env *env, row Row) (Value, error) {
 		case "ISNOTNULL":
 			return v != nil, nil
 		}
+	case InPred:
+		if x.Vals == nil {
+			return nil, fmt.Errorf("sql: subquery IN is not supported here (uncorrelated WHERE/HAVING only)")
+		}
+		xv, err := eval(x.E, env, row)
+		if err != nil {
+			return nil, err
+		}
+		r, err := evalIn(xv, x.Vals)
+		if err != nil {
+			return nil, err
+		}
+		if x.Negated {
+			if r == nil {
+				return nil, nil
+			}
+			return !r.(bool), nil
+		}
+		return r, nil
+	case SubqueryExpr, ExistsPred:
+		return nil, fmt.Errorf("sql: subqueries are supported in top-level WHERE/HAVING only")
 	case BinOp:
 		l, err := eval(x.L, env, row)
 		if err != nil {
@@ -314,6 +335,14 @@ func exprString(e Expr) string {
 			return "(" + exprString(x.E) + " IS NOT NULL)"
 		}
 		return "(" + x.Op + exprString(x.E) + ")"
+	case SubqueryExpr, ExistsPred:
+		return "(subquery)"
+	case InPred:
+		neg := ""
+		if x.Negated {
+			neg = "NOT "
+		}
+		return "(" + exprString(x.E) + " " + neg + "IN (...)"
 	}
 	return "?"
 }

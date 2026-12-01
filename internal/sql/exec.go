@@ -229,6 +229,8 @@ func joinKindTag(kind string) string {
 		return "[left]"
 	case "right":
 		return "[right]"
+	case "full":
+		return "[full]"
 	}
 	return ""
 }
@@ -241,7 +243,7 @@ func (o *nestedLoopJoinOp) Next() (Row, error) {
 				return nil, err
 			}
 			if l == nil {
-				if o.kind != "right" {
+				if o.kind != "right" && o.kind != "full" {
 					return nil, nil
 				}
 				for o.ru < len(o.rightRows) {
@@ -258,14 +260,14 @@ func (o *nestedLoopJoinOp) Next() (Row, error) {
 			if o.leftWidth == 0 {
 				o.leftWidth = len(l)
 			}
-			if o.kind == "left" {
+			if o.kind == "left" || o.kind == "full" {
 				o.hadMatch = false
 			}
 			o.cur = l
 			o.ri = 0
 		}
 		if o.ri >= len(o.rightRows) {
-			if o.kind == "left" && !o.hadMatch {
+			if (o.kind == "left" || o.kind == "full") && !o.hadMatch {
 				l := o.cur
 				o.cur = nil
 				out := make(Row, 0, len(l)+len(o.rightT.Cols))
@@ -283,10 +285,10 @@ func (o *nestedLoopJoinOp) Next() (Row, error) {
 			return nil, err
 		}
 		if ok {
-			if o.kind == "right" {
+			if o.kind == "right" || o.kind == "full" {
 				o.matched[o.ri-1] = true
 			}
-			if o.kind == "left" {
+			if o.kind == "left" || o.kind == "full" {
 				o.hadMatch = true
 			}
 			return combined, nil
@@ -360,7 +362,7 @@ func (o *hashJoinOp) Next() (Row, error) {
 				return nil, err
 			}
 			if l == nil {
-				if o.kind != "right" {
+				if o.kind != "right" && o.kind != "full" {
 					return nil, nil
 				}
 				for o.ru < len(o.rightRows) {
@@ -382,7 +384,7 @@ func (o *hashJoinOp) Next() (Row, error) {
 				return nil, err
 			}
 			idxs := o.byKey[keyString(l[lk])]
-			if o.kind == "left" && len(idxs) == 0 {
+			if (o.kind == "left" || o.kind == "full") && len(idxs) == 0 {
 				out := make(Row, 0, len(l)+len(o.rightT.Cols))
 				out = append(out, l...)
 				return append(out, make(Row, len(o.rightT.Cols))...), nil
@@ -397,7 +399,7 @@ func (o *hashJoinOp) Next() (Row, error) {
 		}
 		i := o.matches[o.ri]
 		o.ri++
-		if o.kind == "right" {
+		if o.kind == "right" || o.kind == "full" {
 			o.matched[i] = true
 		}
 		return append(append(Row(nil), o.cur...), o.rightRows[i]...), nil

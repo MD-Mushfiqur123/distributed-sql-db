@@ -75,8 +75,8 @@ type SelectItem struct {
 	Alias string
 }
 
-// Join is a table join: Kind is "inner", "left", or "right" (OUTER is
-// accepted after LEFT/RIGHT and ignored).
+// Join is a table join: Kind is "inner", "left", "right", or "full"
+// (OUTER is accepted after LEFT/RIGHT/FULL and ignored).
 type Join struct {
 	Table  string
 	Alias  string
@@ -85,6 +85,31 @@ type Join struct {
 	OnCols [2]ColRef // populated when On is a single col=col equality
 	Equi   bool
 }
+
+// SubqueryExpr is an uncorrelated scalar subquery, `(SELECT …)`, appearing
+// in expression position. It is evaluated (folded into a Lit) at plan time —
+// correlated subqueries error out (SQL.md subqueries).
+type SubqueryExpr struct{ Sel *SelectStmt }
+
+// InPred is `expr [NOT] IN (SELECT …)` or `expr [NOT] IN (lit, …)`. Exactly
+// one of Sub (unselected subquery) or Vals (folded by the planner) is set;
+// eval only accepts the folded form. Negated covers postfix NOT IN (the
+// leading-NOT parser branch wraps InPred in UnaryOp instead).
+type InPred struct {
+	E       Expr
+	Negated bool
+	Sub     *SelectStmt
+	Lits    []Expr
+	Vals    []Value
+}
+
+// ExistsPred is `EXISTS (SELECT …)`; like SubqueryExpr it folds to a Lit at
+// plan time (NOT EXISTS comes in as a UnaryOp wrapper).
+type ExistsPred struct{ Sel *SelectStmt }
+
+// AnalyzeStmt forces a full statistics refresh for one table, bounding the
+// NDV drift that incremental DML bumps accumulate.
+type AnalyzeStmt struct{ Table string }
 
 // SelectStmt is a (multi-table) query.
 type SelectStmt struct {

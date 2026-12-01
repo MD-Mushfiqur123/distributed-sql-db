@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"strings"
 	"sync"
+	"sync/atomic"
 
 	"github.com/vibe/distributed-sql-db/internal/mvcc"
 )
@@ -33,6 +34,8 @@ type Engine struct {
 	mu    sync.RWMutex
 	tbl   map[string]*Table
 	stats statsCache
+
+	mutationIndexScans atomic.Int64
 }
 
 // Open creates a SQL engine over an MVCC store, loading persisted schemas.
@@ -135,6 +138,8 @@ func (e *Engine) Exec(query string) (*Result, error) {
 		return &Result{Affected: n}, nil
 	case *SelectStmt:
 		return e.execSelect(s)
+	case *AnalyzeStmt:
+		return nil, e.execAnalyze(s)
 	}
 	return nil, fmt.Errorf("sql: unknown statement type %T", stmt)
 }
@@ -148,6 +153,9 @@ func (e *Engine) Explain(query string) (string, error) {
 	sel, ok := stmt.(*SelectStmt)
 	if !ok {
 		return "", fmt.Errorf("sql: EXPLAIN supports SELECT only")
+	}
+	if err := e.prepareSelect(sel); err != nil {
+		return "", err
 	}
 	e.mu.RLock()
 	defer e.mu.RUnlock()
@@ -238,6 +246,21 @@ func (e *Engine) schema(table string) (*Table, error) {
 }
 
 func (e *Engine) execInsert(s *InsertStmt) error {
+	if s.Select != nil {
+		if err := e.prepareSelect(s.Select); err != nil {
+			return err
+		}
+	} else {
+		for i, r := range s.Rows {
+			for j, ex := range r {
+				fe, err := e.foldSubqueries(ex)
+				if err != nil {
+					return err
+				}
+				s.Rows[i][j] = fe
+			}
+		}
+	}
 	e.mu.RLock()
 	t, err := e.schema(s.Table)
 	e.mu.RUnlock()
@@ -373,6 +396,18 @@ func (e *Engine) execUpdate(s *UpdateStmt) (int64, error) {
 		}
 	}
 	env := singleEnv(t, t.Name)
+	for i := range s.Set {
+		fe, err := e.foldSubqueries(s.Set[i].E)
+		if err != nil {
+			return 0, err
+		}
+		s.Set[i].E = fe
+	}
+	fw, err := e.foldSubqueries(s.Where)
+	if err != nil {
+		return 0, err
+	}
+	s.Where = fw
 	rows, err := e.rowsForMutation(t, s.Where, env)
 	if err != nil {
 		return 0, err
@@ -435,6 +470,11 @@ func (e *Engine) execDelete(s *DeleteStmt) (int64, error) {
 		return 0, err
 	}
 	env := singleEnv(t, t.Name)
+	fw, err := e.foldSubqueries(s.Where)
+	if err != nil {
+		return 0, err
+	}
+	s.Where = fw
 	rows, err := e.rowsForMutation(t, s.Where, env)
 	if err != nil {
 		return 0, err
@@ -461,9 +501,12 @@ func (e *Engine) execDelete(s *DeleteStmt) (int64, error) {
 	return n, nil
 }
 
-// rowsForMutation resolves the rows an UPDATE/DELETE touches. `pk = lit`
-// takes the point-lookup fast path (one GetLatest on the row key) instead
-// of a full table scan — the TPC-B hot path.
+// rowsForMutation resolves the rows an UPDATE/DELETE touches, by cost, on
+// the same access paths as SELECT: `pk = lit` takes the point-lookup fast
+// path (one GetLatest on the row key — the TPC-B hot path); a secondary
+// index wins when its range touches no more than ~25% of the table (the
+// planScan rule); everything else is a filtered table scan. Mutations
+// therefore never pay a full scan just because they mutate.
 func (e *Engine) rowsForMutation(t *Table, where Expr, env *env) ([]tableRow, error) {
 	if lit, ok := pkEqLit(t, where); ok {
 		raw, found, err := e.db.GetLatest(rowKey(t.Name, lit))
@@ -486,7 +529,30 @@ func (e *Engine) rowsForMutation(t *Table, where Expr, env *env) ([]tableRow, er
 		}
 		return []tableRow{{key: rowKey(t.Name, lit), row: row}}, nil
 	}
+	if idx := findIndexFor(t, where); idx != nil {
+		lo, hi, residual := extractIndexBounds(where, idx)
+		idxEst := e.estimateIndexRows(t, idx, lo, hi)
+		rows := e.tableStats(t).Rows
+		if idxEst*4 <= rows {
+			e.mutationIndexScans.Add(1)
+			return e.scanIndex(t, idx, lo, hi, residual, env)
+		}
+	}
 	return e.scanTable(t, where, env)
+}
+
+// execAnalyze forces a full statistics refresh, bounding the NDV drift that
+// incremental DML bumps accumulate between refreshes (SQL.md stats).
+func (e *Engine) execAnalyze(s *AnalyzeStmt) error {
+	e.mu.RLock()
+	t, err := e.schema(s.Table)
+	e.mu.RUnlock()
+	if err != nil {
+		return err
+	}
+	e.invalidateStats(t.Name)
+	e.tableStats(t)
+	return nil
 }
 
 // pkEqLit reports whether where is exactly `<pkColumn> = <literal>` (or the

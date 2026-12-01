@@ -18,8 +18,9 @@ SQL text ──lexer/parser──▶ AST ──planSelect──▶ operator tree
 
 | Statement | Forms supported |
 |---|---|
-| `SELECT` | projection (`*`, expr, `AS`), `WHERE`, `GROUP BY`, `HAVING`, `ORDER BY … ASC/DESC`, `LIMIT`, `[LEFT [OUTER] \| RIGHT [OUTER] \| INNER] JOIN … ON` |
+| `SELECT` | projection (`*`, expr, `AS`), `WHERE`, `GROUP BY`, `HAVING`, `ORDER BY … ASC/DESC`, `LIMIT`, `[LEFT \| RIGHT \| FULL [OUTER] \| INNER] JOIN … ON`, uncorrelated subqueries (`(SELECT …)`, `[NOT] IN`, `[NOT] EXISTS`) |
 | `INSERT` | multi-row literal values, `INSERT INTO t SELECT …` |
+| `ANALYZE [TABLE] t` | force a full statistics refresh (bounds NDV drift) |
 | `UPDATE` | `SET col = expr` with expression RHS (including `salary = salary + 10`) |
 | `DELETE` | with `WHERE` |
 | `CREATE/DROP TABLE` | types `INT`, `TEXT`, `BOOL`; exactly one `PRIMARY KEY` |
@@ -111,10 +112,10 @@ touches nothing (it moves no rows). A bump keeps the cached object —
 planning between DML statements costs zero extra scans. The trade-off is
 that NDV goes **approximate between refreshes**: adding a brand-new `dept`
 value does not grow `NDV[dept]` until something recomputes (the next
-schema change, engine restart, or full refresh) — the same approximation
-PostgreSQL accepts between `ANALYZE` runs, and much cheaper than rescanning
-a growing table on every plan. Selectivity is estimated from cached NDV —
-the textbook heuristic set:
+schema change, engine restart, or an explicit `ANALYZE [TABLE] t`) — the
+same approximation PostgreSQL accepts between `ANALYZE` runs, and much
+cheaper than rescanning a growing table on every plan. Selectivity is
+estimated from cached NDV — the textbook heuristic set:
 
 | predicate | selectivity |
 |---|---|
@@ -213,19 +214,63 @@ and a bare PK equality never scans:
 
 ## Outer joins
 
-`LEFT [OUTER] JOIN`, `RIGHT [OUTER] JOIN`, and `INNER JOIN` share the two
-physical operators (hash join for equi-ON, nested loop otherwise), each now
-carrying a `kind`:
+`LEFT [OUTER] JOIN`, `RIGHT [OUTER] JOIN`, `FULL [OUTER] JOIN`, and
+`INNER JOIN` share the two physical operators (hash join for equi-ON,
+nested loop otherwise), each carrying a `kind`:
 
 - **LEFT**: stream the left side; a left row with no probe hit emits
   `left + NULL` for every right column.
 - **RIGHT**: mark each matched right row; after the left side is exhausted,
   emit `NULL + right` for every unmarked row (the nested-loop variant uses
   a re-scan cursor for the leftovers).
+- **FULL**: both at once — unmatched left rows NULL-fill while streaming,
+  then unmarked right rows emit with a NULL left prefix.
 
-`EXPLAIN` tags the kind — `HashJoin[left](...)`, `NestedLoopJoin[right](...)`
-— and `FULL OUTER` remains future work (needs both-sided marking + a
-third emission pass; the machinery is now in place).
+`EXPLAIN` tags the kind — `HashJoin[left](...)`, `NestedLoopJoin[full](...)`.
+
+## Subqueries
+
+Uncorrelated subqueries are supported in top-level `WHERE`, `HAVING`,
+projection items, `UPDATE SET`, `INSERT VALUES`, and `IN` predicates —
+three forms:
+
+- **Scalar**: `salary = (SELECT MAX(salary) FROM emp)` — exactly one
+  column, at most one row; zero rows yields `NULL` (the standard's
+  scalar-subquery-empty rule), more than one row is an error.
+- **Membership**: `dept IN (SELECT id FROM dept WHERE …)` and the literal
+  list form `dept IN (1, 2)`; postfix `NOT IN` (and leading `NOT`) use the
+  three-valued membership rule: any match is TRUE, otherwise a NULL in the
+  list (or a NULL probe) yields UNKNOWN — so `x NOT IN (1, NULL)` filters
+  everything, exactly as PostgreSQL does.
+- **Existence**: `[NOT] EXISTS (SELECT …)` — folds to a boolean.
+
+**Execution model (the important part):** an uncorrelated subquery has a
+fixed value for the whole statement, so it is executed ONCE at plan time
+and the expression tree is rewritten with the materialized literal / value
+list (`subquery.go` `foldSubqueries`). A filter therefore never re-runs a
+subquery per row — the dependent-join trap that makes naive nested-loop
+subquery execution O(n²) and that Neumann & Kemper's unnesting paper
+(BTW 2015) is about. Folding runs before the planner lock is taken (the
+subqueries themselves plan under `RLock`; nesting it would risk a
+deadlock against queued writers). Correlated subqueries (outer references
+inside the subquery) are not yet unnested — they fail with a clean
+unknown-column error, never a wrong answer; full dependent-join unnesting
+is queued (ADR-0009).
+
+## Mutation access paths
+
+`UPDATE`/`DELETE` choose their row source on the same cost model as
+`SELECT` (catalog.go `rowsForMutation`):
+
+1. `pk = lit` → one `GetLatest` point lookup (the TPC-B hot path);
+2. a secondary index whose range touches ≤ ~25% of the table → the same
+   `IndexScan` machinery SELECT uses (composite leftmost-prefix bounds
+   included), residual filter applied per row;
+3. otherwise a filtered table scan.
+
+Mutations never pay a full scan just because they mutate — the
+`TestMutationUsesSecondaryIndex` pins both the routing (via the
+`mutationIndexScans` counter) and the results.
 
 ## INSERT … SELECT
 
@@ -322,12 +367,19 @@ Semantics fixes shipped with this phase (all pinned by tests):
 
 ## 2.4.10 Testing
 
-`internal/sql/sql_test.go`, `index_test.go`, and `features_test.go` cover:
+`internal/sql/sql_test.go`, `index_test.go`, `features_test.go`, and
+`subquery_test.go` cover:
 WHERE/ORDER/LIMIT, expressions, UPDATE/DELETE (incl. PK-move), GROUP BY
 with all five aggregates, HAVING, ORDER BY on aggregates, equi + non-equi
 joins, LEFT/RIGHT outer joins (unmatched-row preservation, NULL-fill,
 nested-loop fallback for non-equi ON, `HashJoin[left]`/`NestedLoopJoin[right]`
-EXPLAIN tags), INSERT…SELECT (copy, dup-PK abort, column-count mismatch),
+EXPLAIN tags), INSERT…SELECT (copy, dup-PK abort, column-count mismatch), scalar subqueries
+(equality/range/projection, empty→NULL, multi-row error), IN subquery +
+literal lists (three-valued NOT IN with NULL), EXISTS/NOT EXISTS, correlated
+subquery clean rejection, FULL OUTER JOIN (both unmatched sides, hash +
+nested-loop `[full]` tags), mutation access-path routing (indexed
+UPDATE/DELETE via the counter, non-selective stays on scan), and ANALYZE
+stats refresh,
 plan shapes via `EXPLAIN`, schema validation (PK rules, duplicate table,
 drop), NULL semantics (three-valued logic, `COUNT(col)` vs `COUNT(*)`,
 empty-group `AVG`), durability across reopen, MVCC snapshot reads through
@@ -342,12 +394,13 @@ stats Rows/NDV with incremental bump-in-place semantics.
 
 ## Known limitations
 
-- NDV is approximate between full refreshes (incremental bumps only
-  maintain `Rows`); a plan made right after inserting a brand-new value
-  underestimates its selectivity until the next refresh.
-- No `FULL OUTER JOIN`; no subqueries yet (scalar/EXISTS are queued).
-- `UPDATE`/`DELETE` always plan as full scans; the index access path is
-  wired for `SELECT` first (queued: point-write routing through indexes).
+- NDV is approximate between refreshes (incremental bumps only maintain
+  `Rows`); a plan made right after inserting a brand-new value
+  underestimates its selectivity until the next refresh or `ANALYZE`.
+- Correlated subqueries are not unnested yet (they error cleanly);
+  dependent-join unnesting (Neumann & Kemper, full algorithm) is queued.
+- `IN` predicates do not yet feed the index access path (a `dept IN (1,2)`
+  filter plans as a table scan; per-value index seeks are queued).
 - The 25% IndexScan threshold is a fixed rule of thumb, not a calibrated
   cost model (no I/O cost constants yet).
 - Rows are JSON-encoded in the KV layer; a compact binary row format is a
