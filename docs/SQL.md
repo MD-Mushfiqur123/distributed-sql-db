@@ -18,12 +18,12 @@ SQL text ──lexer/parser──▶ AST ──planSelect──▶ operator tree
 
 | Statement | Forms supported |
 |---|---|
-| `SELECT` | projection (`*`, expr, `AS`), `WHERE`, `GROUP BY`, `HAVING`, `ORDER BY … ASC/DESC`, `LIMIT`, `JOIN … ON` (inner) |
-| `INSERT` | multi-row literal values |
+| `SELECT` | projection (`*`, expr, `AS`), `WHERE`, `GROUP BY`, `HAVING`, `ORDER BY … ASC/DESC`, `LIMIT`, `[LEFT [OUTER] \| RIGHT [OUTER] \| INNER] JOIN … ON` |
+| `INSERT` | multi-row literal values, `INSERT INTO t SELECT …` |
 | `UPDATE` | `SET col = expr` with expression RHS (including `salary = salary + 10`) |
 | `DELETE` | with `WHERE` |
 | `CREATE/DROP TABLE` | types `INT`, `TEXT`, `BOOL`; exactly one `PRIMARY KEY` |
-| `CREATE [UNIQUE] INDEX name ON t(col)` / `DROP INDEX name ON t` | single-column secondary indexes, backfilled on create |
+| `CREATE [UNIQUE] INDEX name ON t(c1, c2, …)` / `DROP INDEX name ON t` | composite secondary indexes, backfilled on create |
 
 Expressions: `AND/OR/NOT`, `= != <> < > <= >=`, `+ - * /`, `IS [NOT] NULL`,
 unary minus, literals (`INT`, string, `TRUE/FALSE`, `NULL`), aggregates
@@ -104,10 +104,17 @@ ADR-0003 for the boundary.
 
 ### Table statistics + selectivity (`stats.go`)
 
-`TableStats{Rows, NDV[col]}` is computed by a full scan on first use and
-invalidated by **every** DML statement on the table (always-correct
-invalidation; incremental maintenance is future work). Selectivity is
-estimated from cached NDV — the textbook heuristic set:
+`TableStats{Rows, NDV[col]}` is computed by a full scan on first use, then
+maintained **incrementally**: `INSERT` bumps `Rows` in place (+n on the
+cached object, including the abort path), `DELETE` subtracts, and `UPDATE`
+touches nothing (it moves no rows). A bump keeps the cached object —
+planning between DML statements costs zero extra scans. The trade-off is
+that NDV goes **approximate between refreshes**: adding a brand-new `dept`
+value does not grow `NDV[dept]` until something recomputes (the next
+schema change, engine restart, or full refresh) — the same approximation
+PostgreSQL accepts between `ANALYZE` runs, and much cheaper than rescanning
+a growing table on every plan. Selectivity is estimated from cached NDV —
+the textbook heuristic set:
 
 | predicate | selectivity |
 |---|---|
@@ -131,9 +138,13 @@ holding its mutex.
 Storage layout (see `index.go`):
 
 ```
-entry key:  x:<table>:<col>:<encodedValue><pkString(pk)>
+entry key:  x:<table>:<indexName>:<enc(v1)><enc(v2)>…<pkString(pk)>
 entry val:  pkString(pk)
 ```
+
+The prefix is the **index name**, not the column list: names are unique per
+table (enforced at create time), which makes entries for different indexes
+on the same columns disjoint and lets two indexes share a column set.
 
 - The PK is appended to the **key** so rows sharing a column value (legal
   for a non-unique index) never overwrite each other's entry; it is
@@ -146,6 +157,22 @@ entry val:  pkString(pk)
   - `TEXT`: raw bytes with `0x00 → 0x00 0xFF`, terminated by a bare `0x00`
     (terminator below every byte ⇒ `"ab" < "abc" < "abz"` and `"bob" < "e"`);
   - `BOOL`: one byte `0x00`/`0x01`.
+- **Composite indexes** concatenate the per-column encodings. Every
+  component is order-preserving AND self-delimiting (TEXT ends in a bare
+  `0x00`, INT is fixed 8 bytes, BOOL is 1 byte), so lexicographic byte
+  order is exactly `(v1, v2, …)` tuple order — the trick RocksDB's prefix
+  exporters rely on. A NULL in **any** tuple column leaves the row out of
+  that index entirely.
+- The **leftmost-prefix rule** decides which conjuncts enter the bounds:
+  only a contiguous equality prefix of the index's columns keeps folding
+  deeper columns; a range conjunct (`< <= > >=`) composes with the point
+  prefix and stops the fold. Bounds are built by **concatenation, never
+  global merge** — merging `salary >= 40` bounds with a `dept = 2` point
+  prefix byte-wise would corrupt the range (a real bug during bring-up;
+  `TestCompositeIndexOrderingAndEquivalence` pins it). When a range leaves
+  the upper side unbounded inside a point prefix, the scan becomes a loose
+  superset (`hi = incrementBytes(prefix)`) and that column's conjuncts
+  stay in the residual filter — bounds may over-scan, never under-scan.
 - `NULL` is never indexed (NULL satisfies no comparison — "IS NULL is not
   in the index").
 - `boundsFor` converts `col <op> lit` into a half-open `[lo, hi)` range with
@@ -163,6 +190,12 @@ entry val:  pkString(pk)
   PK moves; `DELETE` removes entries before the row delete so nothing
   dangles.
 
+`findIndexFor` scores every index of the table by how many leftmost
+conjuncts it can consume (a UNIQUE index wins ties) so that
+`i_emp_dept_sal ON emp(dept, salary)` wins for `WHERE dept = 2 AND
+salary = 1120` but is skipped for a bare `WHERE salary = 1120` (second
+column, no leftmost equality prefix → SeqScan + Filter).
+
 `EXPLAIN` shows the chosen path with exact cardinality:
 
 ```
@@ -177,6 +210,33 @@ and a bare PK equality never scans:
    -> PointGet(emp, 12)
 ```
 
+
+## Outer joins
+
+`LEFT [OUTER] JOIN`, `RIGHT [OUTER] JOIN`, and `INNER JOIN` share the two
+physical operators (hash join for equi-ON, nested loop otherwise), each now
+carrying a `kind`:
+
+- **LEFT**: stream the left side; a left row with no probe hit emits
+  `left + NULL` for every right column.
+- **RIGHT**: mark each matched right row; after the left side is exhausted,
+  emit `NULL + right` for every unmarked row (the nested-loop variant uses
+  a re-scan cursor for the leftovers).
+
+`EXPLAIN` tags the kind — `HashJoin[left](...)`, `NestedLoopJoin[right](...)`
+— and `FULL OUTER` remains future work (needs both-sided marking + a
+third emission pass; the machinery is now in place).
+
+## INSERT … SELECT
+
+`INSERT INTO t (cols) SELECT …` runs the SELECT through the full planner
+(indexes, joins, aggregates all apply), then feeds the rows through the
+same coercion + constraint path as literal inserts. Column-count mismatch
+(`produces 3 columns for 2 targets`), PK collisions mid-flight, and UNIQUE
+violations abort the statement; the stats bump is rolled back on abort so
+the cached counters never drift. A statement copying a table into itself
+(`INSERT INTO t SELECT * FROM t`) is legal — rows are materialized before
+the first insert.
 
 ## 2.4.6 Volcano executor
 
@@ -234,19 +294,22 @@ one transaction: three point `UPDATE`s, one `INSERT`, one point `SELECT`.
 ```
 go test ./internal/sql -run XXX -bench TPCB -benchtime 2000x
 
-BenchmarkTPCB-5                 2000    126 µs/op   (~7,900 txn/s, ~39,600 stmt/s)
-BenchmarkTPCBIndexedHistory-5   2000    2.47 ms/op  (indexed insert + indexed read;
-                                                     history table grows to 2000 rows,
-                                                     stats rescan per DML — see below)
+BenchmarkTPCB-5                 2000    133 µs/op   (~7,500 txn/s, ~37,500 stmt/s)
+BenchmarkTPCBIndexedHistory-5   2000     48 µs/op   (indexed insert + indexed read)
 ```
 
 The first version of this benchmark ran at **6.81 ms/op**: every `UPDATE
 accounts WHERE aid = :aid` was a 1000-row full scan. Wiring the
 `pk = lit` detection through the mutation paths (and `PointGet` for
 SELECT) made it **54× faster** — the same class of win the point-lookup
-fast path gives any OLTP workload. Each statement autocommits through the
-MVCC/WAL layer (fsync group commit); multi-statement transactions are
-future work (see Known limitations).
+fast path gives any OLTP workload. `BenchmarkTPCBIndexedHistory` then sat
+at **2.47 ms/op** for the opposite reason: every `INSERT` invalidated the
+stats cache, so every `SELECT` re-scanned the whole growing `history`
+table just to rebuild `TableStats`. Incremental stats maintenance (bump
+`Rows` in place per DML, see above) dropped it to **48 µs/op — a further
+52× **, at the cost of approximate NDV between refreshes. Each statement
+autocommits through the MVCC/WAL layer (fsync group commit);
+multi-statement transactions are future work (see Known limitations).
 
 Semantics fixes shipped with this phase (all pinned by tests):
 
@@ -259,26 +322,30 @@ Semantics fixes shipped with this phase (all pinned by tests):
 
 ## 2.4.10 Testing
 
-`internal/sql/sql_test.go` + `index_test.go` cover: WHERE/ORDER/LIMIT, expressions,
-UPDATE/DELETE (incl. PK-move), GROUP BY with all five aggregates, HAVING,
-ORDER BY on aggregates, equi + non-equi joins, plan shapes via `EXPLAIN`,
-schema validation (PK rules, duplicate table, drop), NULL semantics
-(three-valued logic, `COUNT(col)` vs `COUNT(*)`, empty-group `AVG`),
-durability across reopen, MVCC snapshot reads through the SQL layer, and
-concurrent engine access under `-race`; plus index create/drop, UNIQUE
-violations (insert/update/backfill), index maintenance across UPDATE
-(incl. PK move) and DELETE, INT/TEXT/BOOL range-scan encoding (incl.
-negative integers), NULL-never-indexed, IndexScan-vs-SeqScan plan choice
-via EXPLAIN, index-vs-seq result equivalence, and stats Rows/NDV +
-invalidation after DML.
+`internal/sql/sql_test.go`, `index_test.go`, and `features_test.go` cover:
+WHERE/ORDER/LIMIT, expressions, UPDATE/DELETE (incl. PK-move), GROUP BY
+with all five aggregates, HAVING, ORDER BY on aggregates, equi + non-equi
+joins, LEFT/RIGHT outer joins (unmatched-row preservation, NULL-fill,
+nested-loop fallback for non-equi ON, `HashJoin[left]`/`NestedLoopJoin[right]`
+EXPLAIN tags), INSERT…SELECT (copy, dup-PK abort, column-count mismatch),
+plan shapes via `EXPLAIN`, schema validation (PK rules, duplicate table,
+drop), NULL semantics (three-valued logic, `COUNT(col)` vs `COUNT(*)`,
+empty-group `AVG`), durability across reopen, MVCC snapshot reads through
+the SQL layer, and concurrent engine access under `-race`; plus index
+create/drop, composite indexes (leftmost-prefix choice, range-on-second-
+column residual, index-vs-seq equivalence across 6 query shapes), UNIQUE
+violations (insert/update/backfill, composite + NULL never collides),
+index maintenance across UPDATE (incl. PK move) and DELETE,
+INT/TEXT/BOOL range-scan encoding (incl. negative integers),
+NULL-never-indexed, IndexScan-vs-SeqScan plan choice via EXPLAIN, and
+stats Rows/NDV with incremental bump-in-place semantics.
 
 ## Known limitations
 
-- Stats are invalidated (not maintained) by DML: a statement planning right
-  after a big write rescans the table once to recompute `TableStats`.
-- Only inner joins; `LEFT/RIGHT/FULL` are not parsed yet.
-- No subqueries, no `INSERT ... SELECT`.
-- Indexes are single-column; composite indexes are future work.
+- NDV is approximate between full refreshes (incremental bumps only
+  maintain `Rows`); a plan made right after inserting a brand-new value
+  underestimates its selectivity until the next refresh.
+- No `FULL OUTER JOIN`; no subqueries yet (scalar/EXISTS are queued).
 - `UPDATE`/`DELETE` always plan as full scans; the index access path is
   wired for `SELECT` first (queued: point-write routing through indexes).
 - The 25% IndexScan threshold is a fixed rule of thumb, not a calibrated

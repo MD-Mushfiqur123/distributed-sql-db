@@ -74,8 +74,8 @@ one `INSERT`, one point `SELECT`, each autocommitted through the MVCC/WAL
 layer.
 
 ```
-BenchmarkTPCB-5                 2000     126,315 ns/op   ~7,900 txn/s (~39,600 stmt/s)
-BenchmarkTPCBIndexedHistory-5   2000   2,472,493 ns/op   indexed insert + indexed read
+BenchmarkTPCB-5                 2000     133,251 ns/op   ~7,500 txn/s (~37,500 stmt/s)
+BenchmarkTPCBIndexedHistory-5   2000      47,842 ns/op   indexed insert + indexed read
 ```
 
 **The 54× story** (why this number exists twice): the first TPC-B run
@@ -87,10 +87,22 @@ SELECT, `rowsForMutation` for UPDATE/DELETE) dropped the same workload to
 executor speed, dominates.
 
 The `IndexedHistory` variant pays real index maintenance: each iteration
-writes 2 keys (row + index entry) and plans an IndexScan; it also pays a
-full-table stats rescan per DML (invalidation-based stats — ADR-0006 lists
-incremental maintenance as future work), which is why it grows with table
-size. It is a stress test of the index write path, not an end-state number.
+writes 2 keys (row + index entry) and plans an IndexScan. It used to sit at
+**2.47 ms/op** because stats were invalidated by every DML and each SELECT
+re-scanned the whole growing `history` table to rebuild `TableStats`
+(ADR-0006 listed incremental maintenance as future work). Incremental stats
+maintenance (bump `Rows` in place per DML; NDV approximate between
+refreshes) removed the rescan: **2.47 ms → 48 µs/op, a further 52×**, and
+the number no longer grows with table size.
+
+## Why the two SQL numbers moved apart
+
+- **6.81 ms → 126 µs (54×)**: access-path choice — `PointGet` replaced a
+  1000-row scan for PK equality. Executor cost was never the problem.
+- **2.47 ms → 48 µs (52×)**: plan-time cost — stats maintenance per DML
+  dominated once the access path was right. A planner that rescans the
+  table on every statement is O(table) per query regardless of how fast
+  the executor is.
 
 ## Comparison with LevelDB (official README table, 2011-era disk)
 

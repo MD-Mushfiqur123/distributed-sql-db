@@ -131,7 +131,37 @@ trip per read. Now:
    Step-down (`stepDownLocked`) cancels all pending barriers so a deposed
    leader can never resolve one `ok`.
 
-Lease reads (clock-based, no round trip) remain out of scope on purpose.
+### Leader-lease reads (§6.4, "ReadIndex with leases") — `extendLeaseLocked`
+
+When the ReadIndex heartbeat round is itself too expensive (read-heavy OLTP
+where every `Get` would pay one quorum round), the leader can hold a
+**time-based lease** and skip the round entirely:
+
+1. The ticker's leader branch calls `extendLeaseLocked()` each tick. It
+   sorts contact times (self counts as `now`) and sets
+   `leaseUntil = contacts[⌊N/2⌋+1] + minElectionTO` — deliberately NOT the
+   freshest majority.
+2. `ReadBarrier` returns `readIndex = commitIndex` immediately while
+   `now < leaseUntil`; otherwise it falls through to the full heartbeat
+   round above.
+
+**Why the ⌊N/2⌋+1-th contact and not the freshest majority:** a challenger
+is elected only after a majority EXCLUDING this node grants — ⌈N/2⌉−1 other
+nodes — and each follower's §9.6 pre-vote gate refuses a grant until
+`minElectionTO` after its last contact with us. A challenger therefore
+recruits the ⌈N/2⌉−1 **stalest** followers, and the earliest it can win is
+(the freshest of THOSE contacts) + `minElectionTO`. Taking the freshest
+majority instead would leave a window where an old leader serves reads
+while a new leader already exists. (This off-by-one was a real bug during
+bring-up; `TestReadIndexStaleLeaderServesNothing` pins the expired-lease
+side and `TestLeaseReadsSurviveFollowerLoss` pins the active-lease side.)
+
+**Clock assumption:** the argument needs all nodes to agree on time within
+a bound. This deployment shares one in-memory clock (skew = 0); a real
+cluster must bound clock skew and keep the lease period below
+`minElectionTO` minus the skew bound.
+
+## Safety properties exercised
 
 ## Safety properties exercised
 
@@ -143,6 +173,7 @@ Lease reads (clock-based, no round trip) remain out of scope on purpose.
 | No split-brain writes | quorum-gated commit | `TestFailedOpsDoNotTakeEffect` |
 | Disruption-free rejoin (§9.6) | PreVote probe, frozen term | `TestPreVoteIsolatedNodeNoDisruption` |
 | Reads need live quorum (§6.4) | ReadBarrier majority ack in current term | `TestReadIndexStaleLeaderServesNothing` |
+| Lease reads never outlive leadership (§6.4) | lease = stalest-recruitable-follower contact + minElectionTO; CheckQuorum strips the rest | `TestLeaseReadsSurviveFollowerLoss` |
 | Stale leader steps down | CheckQuorum tick | `TestPartitionMinorityNoProgress` |
 | State-machine safety | single ordered `applier` + index+term keyed results | `TestLinearizabilityConcurrentOps` |
 | Snapshot/restore | sentinel replacement + InstallSnapshot | `TestSnapshotAndLogCompaction` |
@@ -188,9 +219,16 @@ repeated 3×, plus the partition/linearizability subset 6×+ consecutively).
 - **ReadIndex log bypass** (`TestReadIndexReadsSkipLog`): 25 reads after a
   write leave the leader's log length and commit index **byte-identical** —
   reads no longer append entries (previously each read was a log command).
-- **ReadIndex stale leader** (`TestReadIndexStaleLeaderServesNothing`): the
-  isolated leader cannot complete a read barrier (no majority ack); a client
-  routed at it observes the majority's overwrite, never a stale value.
+- **Lease reads under follower loss** (`TestLeaseReadsSurviveFollowerLoss`):
+  the lease becomes active after election and reads succeed with zero
+  heartbeat rounds; cutting the leader off from BOTH followers lapses the
+  lease (≤ `minElectionTO`), CheckQuorum steps the leader down (~2
+  election timeouts), the deposed leader confirms no read barrier, and the
+  surviving pair keeps serving the committed value through cluster routing.
+  Healing restores full reads. The stale-leader test above was updated for
+  the lease window: it waits for `LeaseActive()` to go false (≤150 ms)
+  before asserting the barrier fails — within the lease window the fast
+  path serving a read is by design, not split-brain.
 - **Unconfirmed writes** (`TestFailedOpsDoNotTakeEffect`): a write pinned to
   an isolated leader never becomes visible after healing; the pre-partition
   value is still read. *Semantics note found during this phase:* with
@@ -206,8 +244,8 @@ repeated 3×, plus the partition/linearizability subset 6×+ consecutively).
 
 - Single `Node` mutex serializes RPC handling; per-node goroutines
   (ticker/replicator/applier) keep the critical sections short.
-- Leader-lease reads (clock-based, zero round trip) are not implemented;
-  every read still pays one quorum heartbeat round.
+- Leader-lease reads assume one shared clock (skew = 0); a real cluster
+  needs bounded-skew clocks and a lease period below `minElectionTO`.
 - Membership changes (§6) are not implemented.
 - The transport is in-memory; real TCP/TLS transport arrives with Phase 2.6.
 

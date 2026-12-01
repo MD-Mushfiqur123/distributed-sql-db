@@ -322,6 +322,10 @@ type Node struct {
 	// and when leadership started (grace before quorum checks bite).
 	peerContact  map[NodeID]time.Time
 	becameLeader time.Time
+	// Read lease (§6.4): valid until the earliest-contacted member of the
+	// freshest majority could itself start an election. While active,
+	// ReadBarrier serves without a heartbeat round.
+	leaseUntil time.Time
 
 	stopCh  chan struct{}
 	stopped bool
@@ -428,6 +432,9 @@ func (n *Node) ticker() {
 				if fresh < len(n.peers)/2+1 {
 					n.stepDownLocked(n.currentTerm)
 				}
+			}
+			if n.state == Leader {
+				n.extendLeaseLocked()
 			}
 		default:
 			if !time.Now().Before(n.electionDeadline()) && !n.preVote {
@@ -910,6 +917,52 @@ func (n *Node) ackBarriersLocked(gen uint64, p NodeID) {
 	}
 }
 
+// extendLeaseLocked renews the read lease (§6.4, "ReadIndex with leases").
+// A challenger wins only after a majority EXCLUDING this node grants: that
+// is ⌈N/2⌉-1 other nodes, and a follower grants a PreVote no earlier than
+// minElectionTO after its last contact with us (the §9.6 gate). A challenger
+// will therefore recruit the ⌈N/2⌉-1 STALEST followers, and the earliest it
+// can win is (freshest of those contacts) + minElectionTO — i.e. the
+// ⌊N/2⌋+1-th freshest contact overall (self counts as now). Until then no
+// new leader can exist, so reads may skip the heartbeat round. Sound in this
+// deployment because all nodes share one clock (in-memory transport); a real
+// cluster must bound clock skew and keep the lease below minElectionTO.
+func (n *Node) extendLeaseLocked() {
+	now := time.Now()
+	contacts := make([]time.Time, 0, len(n.peers))
+	contacts = append(contacts, now)
+	for _, p := range n.peers {
+		if p == n.id {
+			continue
+		}
+		t, ok := n.peerContact[p]
+		if !ok {
+			t = time.Time{} // never contacted: lease cannot be held
+		}
+		contacts = append(contacts, t)
+	}
+	idx := len(n.peers)/2 + 1
+	if len(contacts) < idx+1 {
+		return
+	}
+	for i := 0; i < len(contacts); i++ {
+		for j := i + 1; j < len(contacts); j++ {
+			if contacts[j].After(contacts[i]) {
+				contacts[i], contacts[j] = contacts[j], contacts[i]
+			}
+		}
+	}
+	n.leaseUntil = contacts[idx].Add(minElectionTO)
+}
+
+// LeaseActive reports whether this leader currently holds a valid read
+// lease (monitoring/tests).
+func (n *Node) LeaseActive() bool {
+	n.mu.Lock()
+	defer n.mu.Unlock()
+	return n.state == Leader && !n.stopped && time.Now().Before(n.leaseUntil)
+}
+
 // ReadBarrier implements the §6.4 read-only request protocol: capture
 // commitIndex as readIndex, then confirm leadership with a round of
 // AppendEntries to a majority IN THE CURRENT TERM. ok=false means leadership
@@ -921,6 +974,13 @@ func (n *Node) ReadBarrier(timeout time.Duration) (uint64, bool) {
 		return 0, false
 	}
 	readIndex := n.commitIndex
+	if time.Now().Before(n.leaseUntil) {
+		// Lease fast path: a majority confirmed our leadership within the
+		// last minElectionTO, so no other leader can exist yet — skip the
+		// heartbeat round entirely.
+		n.mu.Unlock()
+		return readIndex, true
+	}
 	n.barrierGen++
 	gen := n.barrierGen
 	rb := &readBarrier{

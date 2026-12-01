@@ -58,9 +58,9 @@ func (e *Engine) planSelect(s *SelectStmt) (operator, []string, []Expr, error) {
 			if err != nil {
 				return nil, nil, nil, err
 			}
-			plan = &hashJoinOp{e: e, left: plan, rightT: rt, rightE: rightEnv, leftKey: lk, rightKey: rk, resEnv: env}
+			plan = &hashJoinOp{e: e, left: plan, rightT: rt, rightE: rightEnv, kind: j.Kind, leftKey: lk, rightKey: rk, resEnv: env}
 		} else {
-			plan = &nestedLoopJoinOp{e: e, left: plan, rightT: rt, rightE: rightEnv, on: j.On, resEnv: env}
+			plan = &nestedLoopJoinOp{e: e, left: plan, rightT: rt, rightE: rightEnv, kind: j.Kind, on: j.On, resEnv: env}
 		}
 		env.addTable(ra, rt)
 		if err := walkRefs(j.On, env); err != nil {
@@ -111,8 +111,8 @@ func (e *Engine) planSelect(s *SelectStmt) (operator, []string, []Expr, error) {
 // filtered SeqScan.
 func (e *Engine) planScan(s *SelectStmt, base *Table, env *env, alias string) operator {
 	rows := e.tableStats(base).Rows
-	if idx, col := findIndexFor(base, s.Where); idx != nil {
-		lo, hi, residual := extractIndexBounds(s.Where, col)
+	if idx := findIndexFor(base, s.Where); idx != nil {
+		lo, hi, residual := extractIndexBounds(s.Where, idx)
 		idxEst := e.estimateIndexRows(base, idx, lo, hi)
 		if idxEst*4 <= rows {
 			return &indexScanOp{

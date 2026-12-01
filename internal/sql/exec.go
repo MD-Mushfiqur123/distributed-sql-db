@@ -185,12 +185,16 @@ type nestedLoopJoinOp struct {
 	left      operator
 	rightT    *Table
 	rightE    *env
+	kind      string // "inner" | "left" | "right"
 	on        Expr
 	resEnv    *env
 	rightRows []Row
-	li        int
+	matched   []bool
+	leftWidth int
 	ri        int
+	ru        int
 	cur       Row
+	hadMatch  bool
 }
 
 func (o *nestedLoopJoinOp) Open() error {
@@ -202,10 +206,11 @@ func (o *nestedLoopJoinOp) Open() error {
 		return err
 	}
 	o.rightRows = make([]Row, len(rows))
+	o.matched = make([]bool, len(rows))
 	for i, tr := range rows {
 		o.rightRows[i] = tr.row
 	}
-	o.li, o.ri = -1, 0
+	o.leftWidth, o.ri, o.ru, o.cur, o.hadMatch = 0, 0, 0, nil, false
 	return nil
 }
 
@@ -214,20 +219,59 @@ func (o *nestedLoopJoinOp) children() []operator {
 	return []operator{o.left}
 }
 func (o *nestedLoopJoinOp) describe() string {
-	return fmt.Sprintf("NestedLoopJoin(%s, ON %s)", o.rightT.Name, exprString(o.on))
+	return fmt.Sprintf("NestedLoopJoin%s(%s, ON %s)", joinKindTag(o.kind), o.rightT.Name, exprString(o.on))
+}
+
+// joinKindTag renders the EXPLAIN prefix for a join kind.
+func joinKindTag(kind string) string {
+	switch kind {
+	case "left":
+		return "[left]"
+	case "right":
+		return "[right]"
+	}
+	return ""
 }
 
 func (o *nestedLoopJoinOp) Next() (Row, error) {
 	for {
 		if o.cur == nil {
 			l, err := o.left.Next()
-			if err != nil || l == nil {
+			if err != nil {
 				return nil, err
+			}
+			if l == nil {
+				if o.kind != "right" {
+					return nil, nil
+				}
+				for o.ru < len(o.rightRows) {
+					i := o.ru
+					o.ru++
+					if !o.matched[i] {
+						out := make(Row, 0, o.leftWidth+len(o.rightT.Cols))
+						out = append(out, make(Row, o.leftWidth)...)
+						return append(out, o.rightRows[i]...), nil
+					}
+				}
+				return nil, nil
+			}
+			if o.leftWidth == 0 {
+				o.leftWidth = len(l)
+			}
+			if o.kind == "left" {
+				o.hadMatch = false
 			}
 			o.cur = l
 			o.ri = 0
 		}
 		if o.ri >= len(o.rightRows) {
+			if o.kind == "left" && !o.hadMatch {
+				l := o.cur
+				o.cur = nil
+				out := make(Row, 0, len(l)+len(o.rightT.Cols))
+				out = append(out, l...)
+				return append(out, make(Row, len(o.rightT.Cols))...), nil
+			}
 			o.cur = nil
 			continue
 		}
@@ -239,6 +283,12 @@ func (o *nestedLoopJoinOp) Next() (Row, error) {
 			return nil, err
 		}
 		if ok {
+			if o.kind == "right" {
+				o.matched[o.ri-1] = true
+			}
+			if o.kind == "left" {
+				o.hadMatch = true
+			}
 			return combined, nil
 		}
 	}
@@ -251,34 +301,42 @@ type hashJoinOp struct {
 	left     operator
 	rightT   *Table
 	rightE   *env
+	kind     string // "inner" | "left" | "right"
 	leftKey  ColRef
 	rightKey ColRef
 	resEnv   *env
 
-	table   map[string][]Row
-	matches []Row
-	ri      int
-	cur     Row
+	rightRows []Row
+	matched   []bool
+	byKey     map[string][]int
+	leftWidth int
+	matches   []int
+	ri        int
+	ru        int
+	cur       Row
 }
 
 func (o *hashJoinOp) Open() error {
 	if err := o.left.Open(); err != nil {
 		return err
 	}
-	o.table = map[string][]Row{}
 	rows, err := o.e.scanTable(o.rightT, nil, o.rightE)
 	if err != nil {
 		return err
 	}
+	o.rightRows = make([]Row, len(rows))
+	o.matched = make([]bool, len(rows))
+	o.byKey = map[string][]int{}
 	rk, err := o.rightE.resolve(o.rightKey)
 	if err != nil {
 		return err
 	}
-	for _, tr := range rows {
+	for i, tr := range rows {
+		o.rightRows[i] = tr.row
 		k := keyString(tr.row[rk])
-		o.table[k] = append(o.table[k], tr.row)
+		o.byKey[k] = append(o.byKey[k], i)
 	}
-	o.matches, o.ri, o.cur = nil, 0, nil
+	o.leftWidth, o.matches, o.ri, o.ru, o.cur = 0, nil, 0, 0, nil
 	return nil
 }
 
@@ -287,7 +345,7 @@ func (o *hashJoinOp) children() []operator {
 	return []operator{o.left}
 }
 func (o *hashJoinOp) describe() string {
-	return fmt.Sprintf("HashJoin(%s.%s = %s.%s)", o.leftKey.Table, o.leftKey.Col, o.rightKey.Table, o.rightKey.Col)
+	return fmt.Sprintf("HashJoin%s(%s.%s = %s.%s)", joinKindTag(o.kind), o.leftKey.Table, o.leftKey.Col, o.rightKey.Table, o.rightKey.Col)
 }
 
 func keyString(v Value) string {
@@ -298,24 +356,51 @@ func (o *hashJoinOp) Next() (Row, error) {
 	for {
 		if o.cur == nil {
 			l, err := o.left.Next()
-			if err != nil || l == nil {
+			if err != nil {
 				return nil, err
+			}
+			if l == nil {
+				if o.kind != "right" {
+					return nil, nil
+				}
+				for o.ru < len(o.rightRows) {
+					i := o.ru
+					o.ru++
+					if !o.matched[i] {
+						out := make(Row, 0, o.leftWidth+len(o.rightT.Cols))
+						out = append(out, make(Row, o.leftWidth)...)
+						return append(out, o.rightRows[i]...), nil
+					}
+				}
+				return nil, nil
+			}
+			if o.leftWidth == 0 {
+				o.leftWidth = len(l)
 			}
 			lk, err := o.resEnv.resolve(o.leftKey)
 			if err != nil {
 				return nil, err
 			}
+			idxs := o.byKey[keyString(l[lk])]
+			if o.kind == "left" && len(idxs) == 0 {
+				out := make(Row, 0, len(l)+len(o.rightT.Cols))
+				out = append(out, l...)
+				return append(out, make(Row, len(o.rightT.Cols))...), nil
+			}
 			o.cur = l
-			o.matches = o.table[keyString(l[lk])]
+			o.matches = idxs
 			o.ri = 0
 		}
 		if o.ri >= len(o.matches) {
 			o.cur = nil
 			continue
 		}
-		r := o.matches[o.ri]
+		i := o.matches[o.ri]
 		o.ri++
-		return append(append(Row(nil), o.cur...), r...), nil
+		if o.kind == "right" {
+			o.matched[i] = true
+		}
+		return append(append(Row(nil), o.cur...), o.rightRows[i]...), nil
 	}
 }
 

@@ -25,11 +25,12 @@ type ColDef struct {
 // DropStmt removes a table and its rows.
 type DropStmt struct{ Table string }
 
-// CreateIndexStmt builds a (optionally UNIQUE) secondary index on one column.
+// CreateIndexStmt builds a (optionally UNIQUE) secondary index on one or
+// more columns (composite indexes keep the leftmost-prefix rule).
 type CreateIndexStmt struct {
 	Name   string
 	Table  string
-	Col    string
+	Cols   []string
 	Unique bool
 }
 
@@ -39,11 +40,13 @@ type DropIndexStmt struct {
 	Table string
 }
 
-// InsertStmt bulk-inserts literal rows.
+// InsertStmt inserts literal rows, or the output of a SELECT
+// (INSERT INTO t (cols) SELECT ...; Select non-nil wins over Rows).
 type InsertStmt struct {
 	Table   string
 	Columns []string
 	Rows    [][]Expr
+	Select  *SelectStmt
 }
 
 // UpdateStmt sets columns of matching rows.
@@ -72,10 +75,12 @@ type SelectItem struct {
 	Alias string
 }
 
-// Join is an inner join with an equality condition.
+// Join is a table join: Kind is "inner", "left", or "right" (OUTER is
+// accepted after LEFT/RIGHT and ignored).
 type Join struct {
 	Table  string
 	Alias  string
+	Kind   string
 	On     Expr
 	OnCols [2]ColRef // populated when On is a single col=col equality
 	Equi   bool

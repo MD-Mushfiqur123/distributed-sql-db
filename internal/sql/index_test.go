@@ -268,12 +268,15 @@ func TestTableStatsAndInvalidation(t *testing.T) {
 	}
 
 	mustExec(t, e, `INSERT INTO emp (id, name, dept, salary, active) VALUES (50, 'zed', 4, 1, true)`)
-	if e.stats.get("emp") != nil {
-		t.Fatalf("stats not invalidated by insert")
+	if e.stats.get("emp") != cached {
+		t.Fatalf("insert should bump cached stats in place, not invalidate")
 	}
 	st = e.tableStats(e.tbl["emp"])
-	if st.Rows != 6 || st.NDV["dept"] != 4 {
-		t.Fatalf("recomputed stats wrong: rows=%d deptNDV=%d", st.Rows, st.NDV["dept"])
+	if st.Rows != 6 {
+		t.Fatalf("incrementally bumped stats wrong: rows=%d", st.Rows)
+	}
+	if st.NDV["dept"] != 3 {
+		t.Fatalf("bump must keep NDV approximate (stale until refresh): deptNDV=%d", st.NDV["dept"])
 	}
 
 	mustExec(t, e, `DELETE FROM emp WHERE id = 50`)

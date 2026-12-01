@@ -9,10 +9,11 @@ import (
 	"github.com/vibe/distributed-sql-db/internal/mvcc"
 )
 
-// IndexDef is one secondary index: name + one column + optional uniqueness.
+// IndexDef is one secondary index: name + one or more columns (composite;
+// only the leftmost prefix can serve a seek) + optional uniqueness.
 type IndexDef struct {
 	Name   string
-	Col    string
+	Cols   []string
 	Unique bool
 }
 
@@ -253,49 +254,105 @@ func (e *Engine) execInsert(s *InsertStmt) error {
 			pkCol = i
 		}
 	}
-	for ri, src := range s.Rows {
-		if len(src) != len(s.Columns) {
-			return fmt.Errorf("sql: row %d has %d values for %d columns", ri, len(src), len(s.Columns))
+
+	// Source rows: literal VALUES (evaluated as constants) or the output of
+	// INSERT ... SELECT (already-evaluated projection rows, matched to
+	// s.Columns positionally).
+	var srcRows []Row
+	if s.Select != nil {
+		plan, cols, _, err := e.planSelect(s.Select)
+		if err != nil {
+			return err
 		}
+		if len(cols) != len(s.Columns) {
+			return fmt.Errorf("sql: INSERT ... SELECT produces %d columns for %d targets", len(cols), len(s.Columns))
+		}
+		if err := plan.Open(); err != nil {
+			return err
+		}
+		for {
+			r, nerr := plan.Next()
+			if nerr != nil {
+				plan.Close()
+				return nerr
+			}
+			if r == nil {
+				break
+			}
+			srcRows = append(srcRows, r)
+		}
+		if err := plan.Close(); err != nil {
+			return err
+		}
+	} else {
+		for ri, src := range s.Rows {
+			if len(src) != len(s.Columns) {
+				return fmt.Errorf("sql: row %d has %d values for %d columns", ri, len(src), len(s.Columns))
+			}
+			vals := make(Row, len(src))
+			for vi, e2 := range src {
+				v, err := evalConst(e2)
+				if err != nil {
+					return err
+				}
+				vals[vi] = v
+			}
+			srcRows = append(srcRows, vals)
+		}
+	}
+
+	inserted := int64(0)
+	for _, src := range srcRows {
 		row := make(Row, len(t.Cols))
 		for vi, cname := range s.Columns {
 			idx, ok := colIdx[cname]
 			if !ok {
 				return fmt.Errorf("sql: unknown column %q", cname)
 			}
-			v, err := evalConst(src[vi])
-			if err != nil {
-				return err
-			}
-			cv, err := coerce(v, t.Cols[idx].Type)
+			cv, err := coerce(src[vi], t.Cols[idx].Type)
 			if err != nil {
 				return err
 			}
 			row[idx] = cv
 		}
 		if row[pkCol] == nil {
-			return fmt.Errorf("sql: PRIMARY KEY %q must not be NULL", t.Cols[pkCol].Name)
+			return e.insertAbort(t, inserted, fmt.Errorf("sql: PRIMARY KEY %q must not be NULL", t.Cols[pkCol].Name))
 		}
 		// PRIMARY KEY uniqueness: a silent overwrite would corrupt the
 		// table (the old row would vanish without an error).
 		if _, found, err := e.db.GetLatest(rowKey(t.Name, row[pkCol])); err != nil {
-			return err
+			return e.insertAbort(t, inserted, err)
 		} else if found {
-			return fmt.Errorf("sql: duplicate PRIMARY KEY %v in %q", row[pkCol], t.Name)
+			return e.insertAbort(t, inserted, fmt.Errorf("sql: duplicate PRIMARY KEY %v in %q", row[pkCol], t.Name))
 		}
 		raw, err := encodeRow(row)
 		if err != nil {
-			return err
+			return e.insertAbort(t, inserted, err)
 		}
 		if err := e.db.AutocommitPut(rowKey(t.Name, row[pkCol]), raw); err != nil {
-			return err
+			return e.insertAbort(t, inserted, err)
 		}
 		if err := e.maintainIndex(t, nil, row); err != nil {
-			return err
+			return e.insertAbort(t, inserted, err)
 		}
+		inserted++
 	}
-	e.invalidateStats(t.Name)
+	// Incremental stats: row count moves by the number of inserted rows; no
+	// full rescan needed (NDV drifts and is refreshed on demand — SQL.md).
+	e.stats.bump(t.Name, inserted)
 	return nil
+}
+
+// insertAbort reports a failed multi-row insert: the rows committed so far
+// stay (statement-level atomicity is not provided), and the row-count stat
+// is recomputed from scratch to undo any drift.
+func (e *Engine) insertAbort(t *Table, inserted int64, err error) error {
+	if inserted > 0 {
+		e.stats.bump(t.Name, inserted)
+	} else {
+		e.invalidateStats(t.Name)
+	}
+	return err
 }
 
 func (e *Engine) execUpdate(s *UpdateStmt) (int64, error) {
@@ -365,7 +422,8 @@ func (e *Engine) execUpdate(s *UpdateStmt) (int64, error) {
 		}
 		n++
 	}
-	e.invalidateStats(t.Name)
+	// UPDATE moves no rows: the cached row count stays valid (NDV drifts
+	// slightly and is refreshed on the next full computation — SQL.md).
 	return n, nil
 }
 
@@ -398,7 +456,8 @@ func (e *Engine) execDelete(s *DeleteStmt) (int64, error) {
 		}
 		n++
 	}
-	e.invalidateStats(t.Name)
+	// Incremental stats: deletions shrink the cached row count directly.
+	e.stats.bump(t.Name, -n)
 	return n, nil
 }
 

@@ -123,8 +123,24 @@ func (p *parser) parseSelect() (Stmt, error) {
 	} else if p.cur().kind == tokIdent && !isKeyword(p.cur().val) {
 		s.Alias = p.next().val
 	}
-	for p.accept("JOIN") {
-		j := Join{}
+	for {
+		kind := "inner"
+		if p.accept("LEFT") {
+			kind = "left"
+			p.accept("OUTER")
+		} else if p.accept("RIGHT") {
+			kind = "right"
+			p.accept("OUTER")
+		} else {
+			p.accept("INNER")
+		}
+		if !p.accept("JOIN") {
+			if kind != "inner" {
+				return nil, fmt.Errorf("sql: expected JOIN at %d, got %q", p.cur().pos, p.cur().val)
+			}
+			break
+		}
+		j := Join{Kind: kind}
 		j.Table, err = p.ident()
 		if err != nil {
 			return nil, err
@@ -214,7 +230,7 @@ func (p *parser) parseSelect() (Stmt, error) {
 
 func isKeyword(w string) bool {
 	switch strings.ToUpper(w) {
-	case "JOIN", "ON", "WHERE", "GROUP", "ORDER", "LIMIT", "AS", "BY", "AND", "OR", "HAVING", "DESC", "ASC", "INDEX", "UNIQUE":
+	case "JOIN", "ON", "WHERE", "GROUP", "ORDER", "LIMIT", "AS", "BY", "AND", "OR", "HAVING", "DESC", "ASC", "INDEX", "UNIQUE", "LEFT", "RIGHT", "OUTER", "INNER":
 		return true
 	}
 	return false
@@ -263,6 +279,15 @@ func (p *parser) parseInsert() (Stmt, error) {
 	}
 	if err := p.expect(")"); err != nil {
 		return nil, err
+	}
+	if p.accept("SELECT") {
+		p.i--
+		sel, err := p.parseSelect()
+		if err != nil {
+			return nil, err
+		}
+		s.Select = sel.(*SelectStmt)
+		return s, nil
 	}
 	if err := p.expect("VALUES"); err != nil {
 		return nil, err
@@ -426,14 +451,21 @@ func (p *parser) parseCreateIndex(unique bool) (Stmt, error) {
 	if err := p.expect("("); err != nil {
 		return nil, err
 	}
-	col, err := p.ident()
-	if err != nil {
-		return nil, err
+	var cols []string
+	for {
+		c, err := p.ident()
+		if err != nil {
+			return nil, err
+		}
+		cols = append(cols, c)
+		if !p.accept(",") {
+			break
+		}
 	}
 	if err := p.expect(")"); err != nil {
 		return nil, err
 	}
-	return &CreateIndexStmt{Name: name, Table: tbl, Col: col, Unique: unique}, nil
+	return &CreateIndexStmt{Name: name, Table: tbl, Cols: cols, Unique: unique}, nil
 }
 
 func (p *parser) parseDrop() (Stmt, error) {

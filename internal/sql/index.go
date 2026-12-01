@@ -11,7 +11,7 @@ import (
 
 // Secondary index storage:
 //
-//	entry key:  x:<table>:<col>:<encodedValue><pkString(pk)>
+//	entry key:  x:<table>:<indexName>:<enc(v1)><enc(v2)>...<pkString(pk)>
 //	entry val:  pkString(pk)
 //
 // encodedValue is order-preserving so any comparison/range predicate becomes
@@ -29,6 +29,13 @@ import (
 // the VALUE so a scanned entry needs no key parsing: pkString may contain
 // ':' or 0x00 (text values), making key-splitting ambiguous.
 //
+// Composite indexes concatenate the per-column encodings: every component is
+// order-preserving AND self-delimiting (TEXT ends in a bare 0x00, INT is
+// fixed 8 bytes, BOOL is 1 byte), so lexicographic byte order is exactly
+// (v1, v2, ...) tuple order — the same trick RocksDB's prefix exporters rely
+// on. Only a leftmost contiguous prefix of columns can enter the bounds; the
+// remaining conjuncts stay in the residual filter.
+//
 // NULL is never indexed: NULL never satisfies any comparison, so an entry
 // could never be consulted — the classic "IS NULL is not in the index"
 // property (SQL.md indexes).
@@ -36,8 +43,8 @@ import (
 // The MVCC layer escapes stored keys (0x00 -> 0x00 0xFF), so all scan
 // bounds are escaped here with mvcc.EscapeKey before hitting the store.
 
-func indexPrefix(table, col string) []byte {
-	return []byte("x:" + table + ":" + col + ":")
+func indexPrefix(table, indexName string) []byte {
+	return []byte("x:" + table + ":" + indexName + ":")
 }
 
 // encodeIndexValue renders one column value in order-preserving,
@@ -66,10 +73,54 @@ func encodeIndexValue(v Value) []byte {
 	return nil
 }
 
-// indexEntryKey builds the full key for one row's entry. Two rows with equal
-// column values differ in the pkString suffix, so both entries exist.
-func indexEntryKey(table, col string, val Value, pk Value) []byte {
-	return append(append(indexPrefix(table, col), encodeIndexValue(val)...), []byte(pkString(pk))...)
+// indexEntryKey builds the full key for one row's entry: the concatenated
+// encodings of the indexed column values, then the pkString suffix. Two rows
+// with equal key tuples differ in the suffix, so both entries exist.
+func indexEntryKey(table, indexName string, vals []Value, pk Value) []byte {
+	k := indexPrefix(table, indexName)
+	for _, v := range vals {
+		k = append(k, encodeIndexValue(v)...)
+	}
+	return append(k, []byte(pkString(pk))...)
+}
+
+// encodeIndexTuple concatenates the order-preserving encodings of a row's
+// indexed values (nil never reaches here — callers skip NULL tuples).
+func encodeIndexTuple(vals []Value) []byte {
+	var out []byte
+	for _, v := range vals {
+		out = append(out, encodeIndexValue(v)...)
+	}
+	return out
+}
+
+// conjunct is one folded AND-chain comparison col<op>lit.
+type conjunct struct {
+	col string
+	op  string
+	lit Value
+}
+
+// collectConjuncts flattens the AND-chain of a WHERE into per-column
+// comparisons; everything else is dropped (the caller keeps the original
+// expression as residual when nothing is consumed).
+func collectConjuncts(where Expr) []conjunct {
+	var out []conjunct
+	var walk func(e Expr)
+	walk = func(e Expr) {
+		if and, ok := e.(BinOp); ok && and.Op == "AND" {
+			walk(and.L)
+			walk(and.R)
+			return
+		}
+		if b, ok := e.(BinOp); ok {
+			if c, l, ok := colLitPair(&b); ok {
+				out = append(out, conjunct{col: c, op: b.Op, lit: l})
+			}
+		}
+	}
+	walk(where)
+	return out
 }
 
 // decodePkValue inverts pkString.
@@ -115,81 +166,124 @@ func boundsFor(op string, lit Value) (lo, hi []byte, ok bool) {
 	return nil, nil, false
 }
 
-// findIndexFor returns the best usable index for a top-level comparison or
-// AND-chain on one column (unique preferred), else nil.
-func findIndexFor(t *Table, where Expr) (*IndexDef, string) {
-	col, _, ok := colLitFromWhere(where)
-	if !ok {
-		return nil, ""
+// findIndexFor returns the index whose leftmost columns consume the most
+// conjuncts of the WHERE AND-chain (unique wins ties), else nil — the
+// leftmost-prefix rule of composite indexes.
+func findIndexFor(t *Table, where Expr) *IndexDef {
+	cjs := collectConjuncts(where)
+	if len(cjs) == 0 {
+		return nil
+	}
+	has := map[string]bool{}
+	for _, c := range cjs {
+		has[c.col] = true
 	}
 	var best *IndexDef
+	bestDepth := 0
 	for i := range t.Indexes {
 		idx := &t.Indexes[i]
-		if idx.Col != col {
+		depth := 0
+		for _, c := range idx.Cols {
+			if !has[c] {
+				break
+			}
+			depth++
+		}
+		if depth == 0 {
 			continue
 		}
-		if best == nil || (idx.Unique && !best.Unique) {
-			best = idx
+		if best == nil || depth > bestDepth || (depth == bestDepth && idx.Unique && !best.Unique) {
+			best, bestDepth = idx, depth
 		}
 	}
-	if best == nil {
-		return nil, ""
-	}
-	return best, col
+	return best
 }
 
-// colLitFromWhere digs (col, lit) out of the top-level comparison or the
-// AND-chain's comparisons (the planner extracts one usable conjunct).
-func colLitFromWhere(where Expr) (string, Value, bool) {
-	switch x := where.(type) {
-	case BinOp:
-		if c, l, ok := colLitPair(&x); ok {
-			return c, l, true
-		}
-		if x.Op == "AND" {
-			if c, l, ok := colLitFromWhere(x.L); ok {
-				return c, l, true
-			}
-			return colLitFromWhere(x.R)
-		}
-	}
-	return "", nil, false
-}
-
-// extractIndexBounds folds every usable conjunct on col into one tight
-// range and returns the residual predicate (nil when fully consumed).
-func extractIndexBounds(where Expr, col string) (lo, hi []byte, residual Expr) {
-	var lo2, hi2 []byte
-	var rest []Expr
+// extractIndexBounds folds the WHERE's conjuncts into one tight range over
+// the composite encoded value space. Only the leftmost contiguous equality
+// prefix can keep folding deeper columns; a range conjunct on column i
+// composes with the point prefix and stops the fold. When the range leaves
+// the upper side unbounded inside a point prefix, the scan becomes a
+// superset (everything under that prefix) and the column's conjuncts stay
+// in the residual filter — bounds may over-scan, never under-scan.
+func extractIndexBounds(where Expr, idx *IndexDef) (lo, hi []byte, residual Expr) {
+	cjs := collectConjuncts(where)
+	used := make([]bool, len(cjs))
 	found := false
-	var collect func(e Expr)
-	collect = func(e Expr) {
+	var prefix []byte
+	for _, col := range idx.Cols {
+		colFound, eq := false, false
+		var blo, bhi []byte
+		var marked []int
+		for i, c := range cjs {
+			if used[i] || c.col != col {
+				continue
+			}
+			b2lo, b2hi, usable := boundsFor(c.op, c.lit)
+			if !usable {
+				continue
+			}
+			used[i], colFound, found = true, true, true
+			marked = append(marked, i)
+			if b2lo != nil && (blo == nil || compareBytes(b2lo, blo) > 0) {
+				blo = b2lo
+			}
+			if b2hi != nil && (bhi == nil || compareBytes(b2hi, bhi) < 0) {
+				bhi = b2hi
+			}
+			if c.op == "=" {
+				eq = true
+			}
+		}
+		if !colFound {
+			break
+		}
+		if eq && blo != nil && bhi != nil && compareBytes(bhi, incrementBytes(blo)) == 0 {
+			prefix = append(prefix, blo...)
+			continue
+		}
+		if blo != nil {
+			lo = append(append([]byte(nil), prefix...), blo...)
+		} else if len(prefix) > 0 {
+			lo = append([]byte(nil), prefix...)
+		}
+		if bhi != nil {
+			hi = append(append([]byte(nil), prefix...), bhi...)
+		} else if len(prefix) > 0 {
+			hi = incrementBytes(prefix)
+			for _, i := range marked {
+				used[i] = false
+			}
+		}
+		break
+	}
+	if lo == nil && hi == nil && len(prefix) > 0 {
+		lo = append([]byte(nil), prefix...)
+		hi = incrementBytes(prefix)
+	}
+	if !found {
+		return nil, nil, where
+	}
+	var rest []Expr
+	var walk func(e Expr)
+	walk = func(e Expr) {
 		if and, isAnd := e.(BinOp); isAnd && and.Op == "AND" {
-			collect(and.L)
-			collect(and.R)
+			walk(and.L)
+			walk(and.R)
 			return
 		}
 		if b, isBin := e.(BinOp); isBin {
-			if c, l, ok := colLitPair(&b); ok && c == col {
-				if blo, bhi, usable := boundsFor(b.Op, l); usable {
-					found = true
-					if blo != nil && (lo2 == nil || compareBytes(blo, lo2) > 0) {
-						lo2 = blo
+			if c, l, ok := colLitPair(&b); ok {
+				for i, cj := range cjs {
+					if used[i] && cj.col == c && cj.op == b.Op && keyString(cj.lit) == keyString(l) {
+						return
 					}
-					if bhi != nil && (hi2 == nil || compareBytes(bhi, hi2) < 0) {
-						hi2 = bhi
-					}
-					return
 				}
 			}
 		}
 		rest = append(rest, e)
 	}
-	collect(where)
-	if !found {
-		return nil, nil, where
-	}
-	lo, hi = lo2, hi2
+	walk(where)
 	if len(rest) == 0 {
 		return lo, hi, nil
 	}
@@ -219,9 +313,10 @@ func compareBytes(a, b []byte) int {
 }
 
 // indexScanRange turns value-space bounds into escaped store bounds: the
-// scan covers exactly the entry keys whose encoded value lies in [lo, hi).
-func indexScanRange(table, col string, lo, hi []byte) (scanLo, scanHi []byte) {
-	rawBase := indexPrefix(table, col)
+// scan covers exactly the entry keys whose encoded value tuple lies in
+// [lo, hi).
+func indexScanRange(table, indexName string, lo, hi []byte) (scanLo, scanHi []byte) {
+	rawBase := indexPrefix(table, indexName)
 	base := mvcc.EscapeKey(rawBase)
 	scanLo = base
 	if lo != nil {
@@ -237,7 +332,7 @@ func indexScanRange(table, col string, lo, hi []byte) (scanLo, scanHi []byte) {
 // scanIndex returns the rows reachable through an index range, applying the
 // residual filter. Entries whose data row is missing are skipped.
 func (e *Engine) scanIndex(t *Table, idx *IndexDef, lo, hi []byte, filter Expr, env *env) ([]tableRow, error) {
-	scanLo, scanHi := indexScanRange(t.Name, idx.Col, lo, hi)
+	scanLo, scanHi := indexScanRange(t.Name, idx.Name, lo, hi)
 	var out []tableRow
 	var scanErr error
 	err := e.db.ScanLatest(scanLo, scanHi, func(_, v []byte) bool {
@@ -284,7 +379,7 @@ func (e *Engine) scanIndex(t *Table, idx *IndexDef, lo, hi []byte, filter Expr, 
 // estimateIndexRows counts the index entries in a range — exact, since each
 // entry is one key.
 func (e *Engine) estimateIndexRows(t *Table, idx *IndexDef, lo, hi []byte) int64 {
-	scanLo, scanHi := indexScanRange(t.Name, idx.Col, lo, hi)
+	scanLo, scanHi := indexScanRange(t.Name, idx.Name, lo, hi)
 	var n int64
 	_ = e.db.ScanLatest(scanLo, scanHi, func(_, _ []byte) bool {
 		n++
@@ -294,29 +389,32 @@ func (e *Engine) estimateIndexRows(t *Table, idx *IndexDef, lo, hi []byte) int64
 }
 
 // maintainIndex writes/deletes index entries for one row transition
-// (oldRow=nil insert; newRow=nil delete; both = update / PK move).
+// (oldRow=nil insert; newRow=nil delete; both = update / PK move). A tuple
+// containing NULL is never indexed — a NULL in any column means the row has
+// no entry in that index.
 func (e *Engine) maintainIndex(t *Table, oldRow, newRow Row) error {
 	for _, idx := range t.Indexes {
-		ci := colIndex(t, idx.Col)
-		if ci < 0 {
-			continue
-		}
-		if oldRow != nil && oldRow[ci] != nil {
-			if err := e.deleteRowEntriesForIndex(t, &idx, oldRow[ci], pkColValue(oldRow, t)); err != nil {
+		oldVals, oldOK := indexTuple(t, &idx, oldRow)
+		if oldRow != nil && oldOK {
+			if err := e.deleteRowEntriesForIndex(t, &idx, oldVals, pkColValue(oldRow, t)); err != nil {
 				return err
 			}
 		}
-		if newRow != nil && newRow[ci] != nil {
+		if newRow != nil {
+			newVals, ok := indexTuple(t, &idx, newRow)
+			if !ok {
+				continue
+			}
 			pk := pkColValue(newRow, t)
 			pkc := pkString(pk)
 			if idx.Unique {
-				if taken, err := e.uniqueIndexTaken(t, &idx, newRow[ci], pkc); err != nil {
+				if taken, err := e.uniqueIndexTaken(t, &idx, encodeIndexTuple(newVals), pkc); err != nil {
 					return err
 				} else if taken {
-					return fmt.Errorf("sql: duplicate key value %v violates UNIQUE index %q", newRow[ci], idx.Name)
+					return fmt.Errorf("sql: duplicate key value (%v) violates UNIQUE index %q", joinValues(newVals), idx.Name)
 				}
 			}
-			if err := e.db.AutocommitPut(indexEntryKey(t.Name, idx.Col, newRow[ci], pk), []byte(pkc)); err != nil {
+			if err := e.db.AutocommitPut(indexEntryKey(t.Name, idx.Name, newVals, pk), []byte(pkc)); err != nil {
 				return err
 			}
 		}
@@ -324,14 +422,39 @@ func (e *Engine) maintainIndex(t *Table, oldRow, newRow Row) error {
 	return nil
 }
 
-// uniqueIndexTaken reports whether another row already holds val in a
-// UNIQUE index (scan of the one-value range; our own entries don't count).
-func (e *Engine) uniqueIndexTaken(t *Table, idx *IndexDef, val Value, pk string) (bool, error) {
-	enc := encodeIndexValue(val)
-	if enc == nil {
+// indexTuple extracts the indexed column values of a row; ok=false when the
+// row is nil or any indexed column is NULL (such rows have no entry).
+func indexTuple(t *Table, idx *IndexDef, row Row) ([]Value, bool) {
+	if row == nil {
+		return nil, false
+	}
+	vals := make([]Value, len(idx.Cols))
+	for i, c := range idx.Cols {
+		ci := colIndex(t, c)
+		if ci < 0 || row[ci] == nil {
+			return nil, false
+		}
+		vals[i] = row[ci]
+	}
+	return vals, true
+}
+
+func joinValues(vals []Value) string {
+	parts := make([]string, len(vals))
+	for i, v := range vals {
+		parts[i] = fmt.Sprint(v)
+	}
+	return strings.Join(parts, ", ")
+}
+
+// uniqueIndexTaken reports whether another row already holds the encoded
+// value tuple in a UNIQUE index (scan of the one-value range; our own
+// entries don't count).
+func (e *Engine) uniqueIndexTaken(t *Table, idx *IndexDef, enc []byte, pk string) (bool, error) {
+	if len(enc) == 0 {
 		return false, nil
 	}
-	lo, hi := indexScanRange(t.Name, idx.Col, enc, incrementBytes(enc))
+	lo, hi := indexScanRange(t.Name, idx.Name, enc, incrementBytes(enc))
 	taken := false
 	err := e.db.ScanLatest(lo, hi, func(_, v []byte) bool {
 		if string(v) != pk {
@@ -347,22 +470,22 @@ func (e *Engine) uniqueIndexTaken(t *Table, idx *IndexDef, val Value, pk string)
 // delete so the entries never dangle).
 func (e *Engine) deleteRowEntries(t *Table, row Row) error {
 	for _, idx := range t.Indexes {
-		ci := colIndex(t, idx.Col)
-		if ci < 0 || row[ci] == nil {
+		vals, ok := indexTuple(t, &idx, row)
+		if !ok {
 			continue
 		}
-		if err := e.deleteRowEntriesForIndex(t, &idx, row[ci], pkColValue(row, t)); err != nil {
+		if err := e.deleteRowEntriesForIndex(t, &idx, vals, pkColValue(row, t)); err != nil {
 			return err
 		}
 	}
 	return nil
 }
 
-func (e *Engine) deleteRowEntriesForIndex(t *Table, idx *IndexDef, val, pk Value) error {
-	if val == nil {
+func (e *Engine) deleteRowEntriesForIndex(t *Table, idx *IndexDef, vals []Value, pk Value) error {
+	if vals == nil {
 		return nil
 	}
-	return e.db.AutocommitDelete(indexEntryKey(t.Name, idx.Col, val, pk))
+	return e.db.AutocommitDelete(indexEntryKey(t.Name, idx.Name, vals, pk))
 }
 
 func colIndex(t *Table, col string) int {
@@ -392,15 +515,20 @@ func (e *Engine) execCreateIndex(s *CreateIndexStmt) error {
 	if !ok {
 		return fmt.Errorf("sql: table %q does not exist", s.Table)
 	}
-	ci := colIndex(t, s.Col)
-	if ci < 0 {
-		return fmt.Errorf("sql: unknown column %q", s.Col)
+	for _, c := range s.Cols {
+		if colIndex(t, c) < 0 {
+			return fmt.Errorf("sql: unknown column %q", c)
+		}
+	}
+	if len(s.Cols) == 0 {
+		return fmt.Errorf("sql: index needs at least one column")
 	}
 	for _, idx := range t.Indexes {
 		if idx.Name == s.Name {
 			return fmt.Errorf("sql: index %q already exists", s.Name)
 		}
 	}
+	def := IndexDef{Name: s.Name, Cols: s.Cols, Unique: s.Unique}
 
 	var backfillErr error
 	err := e.db.ScanLatest(tablePrefix(t.Name), incrementBytes(tablePrefix(t.Name)), func(_, v []byte) bool {
@@ -409,21 +537,22 @@ func (e *Engine) execCreateIndex(s *CreateIndexStmt) error {
 			backfillErr = derr
 			return false
 		}
-		if row[ci] == nil {
+		vals, ok := indexTuple(t, &def, row)
+		if !ok {
 			return true
 		}
 		pk := pkColValue(row, t)
 		pkc := pkString(pk)
 		if s.Unique {
-			if taken, err := e.uniqueIndexTaken(t, &IndexDef{Name: s.Name, Col: s.Col}, row[ci], pkc); err != nil {
+			if taken, err := e.uniqueIndexTaken(t, &def, encodeIndexTuple(vals), pkc); err != nil {
 				backfillErr = err
 				return false
 			} else if taken {
-				backfillErr = fmt.Errorf("sql: duplicate key value %v violates UNIQUE index %q", row[ci], s.Name)
+				backfillErr = fmt.Errorf("sql: duplicate key value (%v) violates UNIQUE index %q", joinValues(vals), s.Name)
 				return false
 			}
 		}
-		if perr := e.db.AutocommitPut(indexEntryKey(t.Name, s.Col, row[ci], pk), []byte(pkc)); perr != nil {
+		if perr := e.db.AutocommitPut(indexEntryKey(t.Name, s.Name, vals, pk), []byte(pkc)); perr != nil {
 			backfillErr = perr
 			return false
 		}
@@ -436,7 +565,7 @@ func (e *Engine) execCreateIndex(s *CreateIndexStmt) error {
 		return backfillErr
 	}
 
-	t.Indexes = append(t.Indexes, IndexDef{Name: s.Name, Col: s.Col, Unique: s.Unique})
+	t.Indexes = append(t.Indexes, def)
 	raw, merr := json.Marshal(t)
 	if merr != nil {
 		return merr
@@ -466,7 +595,7 @@ func (e *Engine) execDropIndex(s *DropIndexStmt) error {
 	if pos < 0 {
 		return fmt.Errorf("sql: index %q does not exist", s.Name)
 	}
-	if err := e.deleteIndexEntries(t, target.Col); err != nil {
+	if err := e.deleteIndexEntries(t, target.Name); err != nil {
 		return err
 	}
 	t.Indexes = append(t.Indexes[:pos], t.Indexes[pos+1:]...)
@@ -477,8 +606,8 @@ func (e *Engine) execDropIndex(s *DropIndexStmt) error {
 	return e.db.AutocommitPut([]byte("c:"+t.Name), raw)
 }
 
-func (e *Engine) deleteIndexEntries(t *Table, col string) error {
-	lo, hi := indexScanRange(t.Name, col, nil, nil)
+func (e *Engine) deleteIndexEntries(t *Table, indexName string) error {
+	lo, hi := indexScanRange(t.Name, indexName, nil, nil)
 	var keys [][]byte
 	err := e.db.ScanLatest(lo, hi, func(k, _ []byte) bool {
 		keys = append(keys, append([]byte(nil), k...))
@@ -511,7 +640,7 @@ func unescapeIndexKey(k []byte) []byte {
 // dropTableIndexes removes all index entries for a dropped table.
 func (e *Engine) dropTableIndexes(t *Table) error {
 	for _, idx := range t.Indexes {
-		if err := e.deleteIndexEntries(t, idx.Col); err != nil {
+		if err := e.deleteIndexEntries(t, idx.Name); err != nil {
 			return err
 		}
 	}

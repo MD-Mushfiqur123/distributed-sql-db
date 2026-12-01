@@ -6,10 +6,12 @@ import (
 )
 
 // TableStats are cached per-table cardinalities driving the cost-based
-// planner: row count and per-column number of distinct values (NDV). They
-// are computed by a full scan on first use and invalidated by every DML
-// statement touching the table (simple, always-correct invalidation —
-// incremental maintenance is future work; see SQL.md).
+// planner: row count and per-column number of distinct values (NDV). Stats
+// are computed by a full scan on first use, then maintained INCREMENTALLY:
+// INSERT/DELETE bump the cached row count in place (no rescan per DML), and
+// the cache is only fully invalidated on schema changes (CREATE/DROP INDEX,
+// DROP TABLE). NDV is approximate between refreshes — the same trade the
+// production optimizers make with sampled ANALYZE output (see SQL.md).
 type TableStats struct {
 	Rows int64
 	NDV  map[string]int64
@@ -37,6 +39,16 @@ func (c *statsCache) drop(name string) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	delete(c.table, name)
+}
+
+// bump moves a cached table's row count by delta without a rescan; a no-op
+// when stats were never computed (they stay lazily accurate).
+func (c *statsCache) bump(name string, delta int64) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if s, ok := c.table[name]; ok {
+		s.Rows += delta
+	}
 }
 
 // tableStats returns cached stats, computing them by scan on miss. Callers
